@@ -1,0 +1,71 @@
+#!/bin/bash
+# Auto-start the self-hosted mem0 stack on login.
+# Invoked by ~/Library/LaunchAgents/dev.local.mem0.autostart.plist
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_FILE="${MEM0_LOCAL_CONFIG:-$SCRIPT_DIR/config.env}"
+
+if [ -f "$CONFIG_FILE" ]; then
+  # shellcheck disable=SC1090
+  set -a
+  . "$CONFIG_FILE"
+  set +a
+fi
+
+COMPOSE_FILE="${MEM0_COMPOSE_FILE:-$HOME/code/mem0/server/docker-compose.yaml}"
+LOG="${MEM0_AUTOSTART_LOG:-$SCRIPT_DIR/autostart.log}"
+DOCKER_WAIT_SECS=180
+
+log() {
+  printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$LOG"
+}
+
+# Ensure docker CLI on PATH (LaunchAgents start with a minimal PATH).
+export PATH="/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:$PATH"
+
+if ! command -v docker >/dev/null 2>&1; then
+  log "ERROR: docker CLI not found on PATH=$PATH"
+  exit 1
+fi
+
+if [ ! -f "$COMPOSE_FILE" ]; then
+  log "ERROR: compose file missing at $COMPOSE_FILE"
+  exit 1
+fi
+
+log "starting; waiting for Docker daemon (up to ${DOCKER_WAIT_SECS}s)"
+
+# If Docker Desktop isn't running, launch it.
+if ! docker info >/dev/null 2>&1; then
+  if [ -d /Applications/Docker.app ]; then
+    log "Docker Desktop not running; launching it"
+    open -ga Docker || log "warn: open -a Docker returned non-zero"
+  fi
+fi
+
+# Poll until the daemon answers or we time out.
+deadline=$(( $(date +%s) + DOCKER_WAIT_SECS ))
+while ! docker info >/dev/null 2>&1; do
+  if [ "$(date +%s)" -ge "$deadline" ]; then
+    log "ERROR: Docker daemon did not become ready within ${DOCKER_WAIT_SECS}s"
+    exit 1
+  fi
+  sleep 3
+done
+
+log "Docker ready; bringing stack up via $COMPOSE_FILE"
+if docker compose -f "$COMPOSE_FILE" up -d >> "$LOG" 2>&1; then
+  log "compose up -d: ok"
+else
+  log "ERROR: compose up -d failed (exit $?)"
+  exit 1
+fi
+
+# Quick health probe — non-blocking, just for the log.
+sleep 5
+api_status=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8888/auth/setup-status || echo '???')
+dash_status=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/api/health || echo '???')
+log "health: api=$api_status dashboard=$dash_status"
+log "done"
