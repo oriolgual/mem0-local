@@ -1,0 +1,75 @@
+diff --git i/server/main.py w/server/main.py
+index 098712bf..334aac1b 100644
+--- i/server/main.py
++++ w/server/main.py
+@@ -57,8 +57,8 @@ SENSITIVE_CONFIG_KEYS = {
+ SKIPPED_REQUEST_LOG_PATHS = {"/api/health", "/docs", "/redoc", "/openapi.json"}
+ SKIPPED_REQUEST_LOG_PREFIXES = ("/requests",)
+ 
+-BUNDLED_LLM_PROVIDERS = ("openai", "anthropic", "gemini")
+-BUNDLED_EMBEDDER_PROVIDERS = ("openai", "gemini")
++BUNDLED_LLM_PROVIDERS = ("openai", "anthropic", "gemini", "ollama")
++BUNDLED_EMBEDDER_PROVIDERS = ("openai", "gemini", "ollama")
+ 
+ 
+ def _warn_if_unconfigured() -> None:
+@@ -112,8 +112,42 @@ POSTGRES_COLLECTION_NAME = os.environ.get("POSTGRES_COLLECTION_NAME", "memories"
+ 
+ OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+ HISTORY_DB_PATH = os.environ.get("HISTORY_DB_PATH", "/app/history/history.db")
++DEFAULT_LLM_PROVIDER = os.environ.get("MEM0_DEFAULT_LLM_PROVIDER", "openai")
+ DEFAULT_LLM_MODEL = os.environ.get("MEM0_DEFAULT_LLM_MODEL", "gpt-4.1-nano-2025-04-14")
++DEFAULT_EMBEDDER_PROVIDER = os.environ.get("MEM0_DEFAULT_EMBEDDER_PROVIDER", "openai")
+ DEFAULT_EMBEDDER_MODEL = os.environ.get("MEM0_DEFAULT_EMBEDDER_MODEL", "text-embedding-3-small")
++EMBEDDER_DIMS = int(os.environ.get("MEM0_EMBEDDER_DIMS", "1536"))
++OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://ollama:11434")
++
++if DEFAULT_LLM_PROVIDER == "ollama":
++    DEFAULT_LLM_CONFIG = {
++        "provider": "ollama",
++        "config": {
++            "model": DEFAULT_LLM_MODEL,
++            "temperature": 0.2,
++            "ollama_base_url": OLLAMA_BASE_URL,
++        },
++    }
++else:
++    DEFAULT_LLM_CONFIG = {
++        "provider": DEFAULT_LLM_PROVIDER,
++        "config": {"api_key": OPENAI_API_KEY, "temperature": 0.2, "model": DEFAULT_LLM_MODEL},
++    }
++
++if DEFAULT_EMBEDDER_PROVIDER == "ollama":
++    DEFAULT_EMBEDDER_CONFIG = {
++        "provider": "ollama",
++        "config": {
++            "model": DEFAULT_EMBEDDER_MODEL,
++            "embedding_dims": EMBEDDER_DIMS,
++            "ollama_base_url": OLLAMA_BASE_URL,
++        },
++    }
++else:
++    DEFAULT_EMBEDDER_CONFIG = {
++        "provider": DEFAULT_EMBEDDER_PROVIDER,
++        "config": {"api_key": OPENAI_API_KEY, "model": DEFAULT_EMBEDDER_MODEL},
++    }
+ 
+ DEFAULT_CONFIG = {
+     "version": "v1.1",
+@@ -126,13 +160,11 @@ DEFAULT_CONFIG = {
+             "user": POSTGRES_USER,
+             "password": POSTGRES_PASSWORD,
+             "collection_name": POSTGRES_COLLECTION_NAME,
++            "embedding_model_dims": EMBEDDER_DIMS,
+         },
+     },
+-    "llm": {
+-        "provider": "openai",
+-        "config": {"api_key": OPENAI_API_KEY, "temperature": 0.2, "model": DEFAULT_LLM_MODEL},
+-    },
+-    "embedder": {"provider": "openai", "config": {"api_key": OPENAI_API_KEY, "model": DEFAULT_EMBEDDER_MODEL}},
++    "llm": DEFAULT_LLM_CONFIG,
++    "embedder": DEFAULT_EMBEDDER_CONFIG,
+     "history_db_path": HISTORY_DB_PATH,
+ }
+ 

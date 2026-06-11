@@ -30,11 +30,15 @@ mem0-local/
 ├── config.env.example
 ├── server.py
 ├── autostart.sh
-└── hooks/
-    ├── _common.py
-    ├── session_start.py
-    ├── user_prompt.py
-    └── pre_compact.py
+├── hooks/
+│   ├── _common.py
+│   ├── session_start.py
+│   ├── user_prompt.py
+│   └── pre_compact.py
+└── ollama/
+    ├── mem0-server-ollama.patch
+    ├── docker-compose.override.yaml
+    └── reembed_ollama.py
 ```
 
 Do not commit your real `config.env`; it contains your mem0 API key.
@@ -50,6 +54,7 @@ Following this README sets up:
 - Optional Claude Code lifecycle hooks.
 - Optional Codex MCP registration.
 - Optional macOS login autostart.
+- Optional fully local LLM and embedder via Ollama (section 8).
 
 Assumptions:
 
@@ -383,19 +388,24 @@ explicit MCP tool calls.
 
 ## 7. Optional macOS autostart
 
-`autostart.sh` starts Docker Desktop if needed, waits for the Docker daemon,
-then runs:
-
-```bash
-docker compose -f "$MEM0_COMPOSE_FILE" up -d
-```
+`autostart.sh` starts the container runtime if needed, waits for the Docker
+daemon, then runs `docker compose up -d` against your compose file (plus
+`docker-compose.override.yaml` when one sits next to it).
 
 The example `config.env` points autostart at the mem0 server checkout from
 step 1:
 
 ```dotenv
 MEM0_COMPOSE_FILE=${HOME}/code/mem0/server/docker-compose.yaml
+# "docker-desktop" (default) or "colima"
+MEM0_CONTAINER_RUNTIME=docker-desktop
 ```
+
+Pick the runtime you actually created the stack on and stay on it. Docker
+Desktop and Colima keep separate volume storage: booting the stack on the
+other runtime starts from an empty database, and the dashboard greets you
+with the first-admin setup wizard as if your data were gone. It is not —
+it lives in the other runtime's VM.
 
 Create a LaunchAgent:
 
@@ -435,6 +445,122 @@ launchctl bootout "gui/$(id -u)/dev.local.mem0.autostart"
 bash "$MEM0_LOCAL_DIR/autostart.sh"
 tail -20 "$MEM0_LOCAL_DIR/autostart.log"
 ```
+
+## 8. Optional: fully local LLM and embedder via Ollama
+
+By default the mem0 server calls OpenAI for two jobs: an LLM that extracts
+facts on every `add_memory`, and an embedder that vectorizes text on every
+add and search. Both can run locally through [Ollama](https://ollama.com),
+removing the cloud dependency and per-call cost. The `ollama/` directory in
+this repo holds the three artifacts the setup needs.
+
+### Where to run Ollama: host, not container
+
+On macOS, run Ollama natively on the host (`brew install ollama`). A
+containerized Ollama lives inside a Linux VM with no access to the Apple
+GPU, which is fine for a small embedding model but makes an 8B-class LLM
+crawl at a few tokens per second. On the host, Ollama uses Metal and an
+8B model answers an extraction call in under a second warm.
+
+```bash
+brew install ollama
+brew services start ollama   # launchd service, survives reboots
+ollama pull mxbai-embed-large   # embedder, 1024 dims, ~670MB
+ollama pull llama3.1:8b         # extraction LLM, ~4.9GB
+```
+
+Model guidance: pick a non-thinking instruct model for the LLM. mem0's
+Ollama driver cannot disable thinking modes, so a model like `qwen3:8b`
+burns hundreds of hidden reasoning tokens (roughly 10 extra seconds) per
+extraction call before emitting its JSON. `llama3.1:8b` has no thinking
+mode and matches mem0's own defaults.
+
+### Patch the mem0 server
+
+The stock server hardcodes OpenAI as the only configured provider and
+gates others behind `BUNDLED_*_PROVIDERS`. Apply this repo's patch to make
+provider selection env-driven:
+
+```bash
+cd "$HOME/code/mem0"
+git apply "$MEM0_LOCAL_DIR/ollama/mem0-server-ollama.patch"
+```
+
+Copy the compose override next to the server compose file:
+
+```bash
+cp "$MEM0_LOCAL_DIR/ollama/docker-compose.override.yaml" "$HOME/code/mem0/server/"
+```
+
+The override does two things: maps `host.docker.internal` to the host so
+the container can reach host Ollama, and adds `pip install -q ollama` to
+the container start command (mem0's Ollama integration falls back to an
+interactive `input()` prompt when the package is missing, which kills a
+headless server). `docker compose` auto-loads the override when you run it
+from the server directory without `-f`; if you script compose with an
+explicit `-f`, pass both files (this repo's `autostart.sh` does).
+
+Then set the providers in `server/.env`:
+
+```dotenv
+MEM0_DEFAULT_LLM_PROVIDER=ollama
+MEM0_DEFAULT_LLM_MODEL=llama3.1:8b
+MEM0_DEFAULT_EMBEDDER_PROVIDER=ollama
+MEM0_DEFAULT_EMBEDDER_MODEL=mxbai-embed-large
+MEM0_EMBEDDER_DIMS=1024
+OLLAMA_BASE_URL=http://host.docker.internal:11434
+```
+
+On a fresh install, that is everything: continue with the bootstrap from
+section 1 and the stack is fully local from the first memory.
+
+### Migrating an existing store: re-embedding
+
+Swapping the LLM is free — it only touches the write path. Swapping the
+embedder is not: vectors from different models are incompatible, and the
+pgvector column is fixed-width (OpenAI's `text-embedding-3-small` is 1536
+dims, `mxbai-embed-large` is 1024). Existing memories must be re-embedded
+from their stored text. The raw text survives in the `payload` column, so
+nothing is lost — only the vectors are rebuilt.
+
+```bash
+cd "$HOME/code/mem0/server"
+
+# 1. Back up, twice: a SQL dump on the host, and the table kept in place.
+mkdir -p backups
+docker compose exec postgres pg_dump -U postgres -d postgres -t memories \
+  > backups/memories_pre_ollama.sql
+
+# 2. Stop the API, keep the old table under a new name.
+docker compose stop mem0
+docker compose exec postgres psql -U postgres -d postgres \
+  -c "ALTER TABLE memories RENAME TO memories_openai_1536;"
+
+# 3. Restart with the new env. mem0 creates a fresh collection at the new
+#    dimension on first use; trigger it with any search.
+docker compose up -d mem0
+
+# 4. Re-embed every old row into the new table (idempotent, preserves ids,
+#    payloads, and timestamps).
+cp "$MEM0_LOCAL_DIR/ollama/reembed_ollama.py" .
+docker compose exec mem0 python /app/reembed_ollama.py
+
+# 5. Recreate the vector index for search speed.
+docker compose exec postgres psql -U postgres -d postgres -c \
+  "CREATE INDEX IF NOT EXISTS memories_1024_hnsw_idx ON memories USING hnsw (vector vector_cosine_ops);"
+```
+
+The script targets the table name and models used above; edit its
+constants if yours differ. Verify with a search through the MCP shim or
+the dashboard, then drop `memories_openai_1536` whenever you stop wanting
+the rollback path.
+
+### Reverting
+
+Set the `MEM0_DEFAULT_*_PROVIDER` vars back to `openai` and restart. If
+you re-embedded, also rename the tables back (`memories` to
+`memories_ollama_1024`, `memories_openai_1536` to `memories`) — the old
+OpenAI vectors still match the old embedder.
 
 ## Verify the Setup
 
@@ -522,6 +648,8 @@ instruction from `~/.claude/CLAUDE.md`, and the mem0 blocks from
 | Hooks are silent with memories present | Scope mismatch. Confirm `user_id`, `agent_id`, and `run_id` in the dashboard or search without `agent_id`. |
 | Hooks fail but Claude Code keeps working | Expected failure mode. Hooks log to stderr and exit cleanly so memory outages do not block prompts. |
 | Server returns `401` | `MEM0_API_KEY` is missing/stale or auth was reconfigured in the mem0 server. |
-| Server returns `502` or memory extraction fails | The mem0 server cannot reach its configured LLM/embedder provider. Check `server/.env` and Docker logs. |
+| Server returns `502` or memory extraction fails | The mem0 server cannot reach its configured LLM/embedder provider. Check `server/.env` and Docker logs. For Ollama: confirm `curl localhost:11434/api/version` works on the host and the container resolves `host.docker.internal`. |
+| Dashboard shows the first-admin setup wizard but you already created one | The stack booted on the wrong container runtime (Docker Desktop vs Colima). Your data is intact in the other runtime's volumes; switch back (see section 7). |
+| `add_memory` is slow with Ollama | First call after idle loads the model into GPU memory (cold start). If every call is slow, you are likely running Ollama inside the VM (CPU-only) or using a thinking model — see section 8. |
 | Pre-compact hook times out | Transcript files can be large. Lower `MAX_TURNS` or `MAX_CONTENT_CHARS` in `hooks/pre_compact.py`. |
 | Autostart exits with code `1` | Check `autostart.log`; common causes are missing Docker CLI, Docker Desktop not starting within the timeout, or a wrong `MEM0_COMPOSE_FILE`. |
