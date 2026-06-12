@@ -84,24 +84,24 @@ Create and edit the server environment:
 
 ```bash
 cp .env.example .env
-python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
+for _ in 1 2 3; do python3 -c 'import secrets; print(secrets.token_urlsafe(48))'; done
 ```
 
-In `server/.env`, set the provider key and JWT secret:
+In `server/.env`, fill in the four values the compose stack requires before it
+will start. Use one freshly generated secret per slot; reusing one across all
+three is fine for local-only setups but not advised:
 
 ```dotenv
-OPENAI_API_KEY=<your-provider-key>
-JWT_SECRET=<the-generated-secret>
+OPENAI_API_KEY=<your-provider-key>     # leave blank if going fully local via Ollama (section 8)
+POSTGRES_PASSWORD=<generated-secret>   # docker-compose refuses to start without this
+JWT_SECRET=<generated-secret>
+ADMIN_API_KEY=<generated-secret>
 ```
 
-Then comment out the empty Postgres override lines so the Docker Compose
-defaults are used:
+The other `POSTGRES_*` entries in `.env.example` (`HOST`, `PORT`, `DB`, `USER`,
+`COLLECTION_NAME`) already match the bundled compose stack — leave them as-is.
 
-```bash
-perl -0pi -e 's/^(POSTGRES_(HOST|PORT|DB|USER|PASSWORD|COLLECTION_NAME)=)/# \1/mg' .env
-```
-
-You can use another provider if your mem0 server configuration supports it.
+You can use another LLM provider if your mem0 server configuration supports it.
 The important part is that the server has a working LLM and embedder provider
 before you bootstrap it.
 
@@ -208,6 +208,16 @@ python3 -m venv .venv
 cp config.env.example config.env
 chmod 600 config.env
 ```
+
+> **Python 3.14 note.** On Python 3.14, `python3 -m venv .venv` can fail in
+> `ensurepip` and silently leave a venv with no `pip` binary — the next
+> `.venv/bin/pip install` then crashes with `no such file or directory`. If
+> `python3 --version` reports 3.14, create the venv with an explicit older
+> interpreter (3.11–3.13 all work):
+>
+> ```bash
+> python3.13 -m venv .venv
+> ```
 
 Run future setup commands from that clone directory. If you open a new
 terminal, first `cd` into the clone and set:
