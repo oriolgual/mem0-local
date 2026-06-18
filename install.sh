@@ -48,4 +48,8 @@ if [ ! -f "$INSTALL_DIR/install.py" ]; then
 fi
 
 chmod +x "$INSTALL_DIR/install.py" 2>/dev/null || true
+if { true </dev/tty; } 2>/dev/null; then
+  exec python3 "$INSTALL_DIR/install.py" "$@" </dev/tty
+fi
+
 exec python3 "$INSTALL_DIR/install.py" "$@"
