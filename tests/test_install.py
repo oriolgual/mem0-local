@@ -45,6 +45,12 @@ class InstallHelpersTest(unittest.TestCase):
         self.assertEqual(install.extract_api_key("created key m0sk_text-123"), "m0sk_text-123")
         self.assertEqual(install.extract_api_key("{}"), "")
 
+    def test_resolve_container_runtime_auto_detects_colima(self):
+        self.assertEqual(install.resolve_container_runtime("auto", docker_context="colima"), "colima")
+        self.assertEqual(install.resolve_container_runtime("auto", docker_host="unix:///Users/me/.colima/default/docker.sock"), "colima")
+        self.assertEqual(install.resolve_container_runtime("auto", docker_context="desktop-linux"), "docker-desktop")
+        self.assertEqual(install.resolve_container_runtime("docker-desktop", docker_context="colima"), "docker-desktop")
+
     def test_build_config_non_interactive_defaults_are_safe(self):
         with tempfile.TemporaryDirectory() as tmp:
             ns = install.parse_args(

@@ -19,6 +19,7 @@ from pathlib import Path
 MEM0_REPO = "https://github.com/mem0ai/mem0.git"
 DEFAULT_BASE_URL = "http://localhost:8888"
 DEFAULT_DASHBOARD_URL = "http://localhost:3000"
+DOCKER_WAIT_SECS = 180
 CODEX_BEGIN = "# >>> mem0-local managed block >>>"
 CODEX_END = "# <<< mem0-local managed block <<<"
 CLAUDE_INSTRUCTION_BEGIN = "<!-- mem0-local managed block -->"
@@ -221,7 +222,43 @@ class Installer:
             self.run_cmd([str(pip), "install", "mcp>=1.2.0", "httpx>=0.27"])
 
     def start_stack(self) -> None:
+        self.ensure_container_runtime()
         self.run_cmd(["make", "up"], cwd=self.cfg.server_dir)
+
+    def ensure_container_runtime(self) -> None:
+        if self.docker_info_ok():
+            return
+        if self.cfg.container_runtime == "colima":
+            if not shutil.which("colima"):
+                raise SystemExit("Docker context points at Colima, but the colima CLI is not installed.")
+            self.run_cmd(["colima", "start"], check=False)
+        elif sys.platform == "darwin" and Path("/Applications/Docker.app").exists():
+            self.run_cmd(["open", "-ga", "Docker"], check=False)
+        self.wait_for_docker()
+
+    def docker_info_ok(self) -> bool:
+        if self.cfg.dry_run:
+            self.say("DRY RUN: docker info")
+            return False
+        return subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+    def wait_for_docker(self) -> None:
+        if self.cfg.dry_run:
+            self.say(f"DRY RUN: wait up to {DOCKER_WAIT_SECS}s for Docker daemon")
+            return
+        deadline = time.monotonic() + DOCKER_WAIT_SECS
+        last_output = ""
+        while time.monotonic() < deadline:
+            result = subprocess.run(["docker", "info"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if result.returncode == 0:
+                return
+            last_output = result.stdout
+            time.sleep(3)
+        context = get_docker_context()
+        raise SystemExit(
+            "Docker daemon did not become ready. "
+            f"runtime={self.cfg.container_runtime}, docker_context={context or 'unknown'}\n{last_output}"
+        )
 
     def bootstrap_admin(self) -> None:
         if self.cfg.api_key:
@@ -608,6 +645,21 @@ def shell_quote(value: str) -> str:
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
+def get_docker_context() -> str:
+    if not shutil.which("docker"):
+        return ""
+    result = subprocess.run(["docker", "context", "show"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def resolve_container_runtime(choice: str, *, docker_context: str = "", docker_host: str = "") -> str:
+    if choice != "auto":
+        return choice
+    if docker_context == "colima" or ".colima" in docker_host:
+        return "colima"
+    return "docker-desktop"
+
+
 def prompt(text: str, default: str = "") -> str:
     suffix = f" [{default}]" if default else ""
     answer = input(f"{text}{suffix}: ").strip()
@@ -637,7 +689,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--admin-password", default="")
     parser.add_argument("--admin-name", default="")
     parser.add_argument("--bootstrap", choices=["browser", "cli", "skip"], default="")
-    parser.add_argument("--container-runtime", choices=["docker-desktop", "colima"], default="docker-desktop")
+    parser.add_argument("--container-runtime", choices=["auto", "docker-desktop", "colima"], default="auto")
     parser.add_argument("--with-claude", action="store_true")
     parser.add_argument("--with-codex", action="store_true")
     parser.add_argument("--with-hooks", action="store_true")
@@ -701,7 +753,11 @@ def build_config(args: argparse.Namespace) -> InstallerConfig:
         admin_password=admin_password,
         admin_name=admin_name,
         bootstrap=bootstrap,
-        container_runtime=args.container_runtime,
+        container_runtime=resolve_container_runtime(
+            args.container_runtime,
+            docker_context=get_docker_context(),
+            docker_host=os.environ.get("DOCKER_HOST", ""),
+        ),
         with_claude=with_claude,
         with_codex=with_codex,
         with_hooks=with_hooks,

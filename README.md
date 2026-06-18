@@ -111,6 +111,11 @@ By default, the installer:
 - Backs up dotfiles before editing them. Use `--no-edit-dotfiles` to print the
   Claude/Codex config blocks instead.
 
+The Docker runtime defaults to `auto`: if your active Docker context or
+`DOCKER_HOST` points at Colima, the installer starts Colima before running the
+mem0 compose stack. Override with `--container-runtime docker-desktop` or
+`--container-runtime colima` when needed.
+
 The installer does not automate the Ollama re-embedding migration from section
 8. That migration changes database tables and should stay an explicit manual
 maintenance task.
