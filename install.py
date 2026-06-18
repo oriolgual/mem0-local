@@ -114,6 +114,7 @@ class Installer:
                 self.require_command("docker")
         if not self.cfg.skip_venv and not self.cfg.skip_shim:
             self.require_command("python3")
+            self.require_python_venv()
         if self.cfg.with_claude:
             self.require_command("claude", optional=True)
         if self.cfg.provider == "ollama" and self.cfg.install_ollama:
@@ -400,6 +401,18 @@ class Installer:
             self.say(f"{msg}; related step will be skipped if needed")
             return
         raise SystemExit(msg)
+
+    def require_python_venv(self) -> None:
+        if self.cfg.dry_run:
+            self.say("DRY RUN: python3 -c 'import ensurepip'")
+            return
+        result = subprocess.run(["python3", "-c", "import ensurepip"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode == 0:
+            return
+        raise SystemExit(
+            "python3 venv support is missing because ensurepip is unavailable. "
+            "On Debian/Ubuntu, install it with: sudo apt-get install -y python3-venv"
+        )
 
     def run_cmd(
         self,
