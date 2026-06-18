@@ -27,6 +27,8 @@ For the upstream mem0 server setup, see the official docs:
 ```text
 mem0-local/
 ├── README.md
+├── install.sh
+├── install.py
 ├── config.env.example
 ├── server.py
 ├── autostart.sh
@@ -62,6 +64,59 @@ Assumptions:
 - Codex CLI is already installed if you want Codex integration.
 - You are on macOS for the LaunchAgent autostart section. The mem0 server and
   MCP shim are not macOS-specific.
+
+## Quick start: installer
+
+The easiest path is the classic curl-to-bash bootstrapper:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/oriolgual/mem0-local/main/install.sh | bash
+```
+
+Pass installer flags after `bash -s --`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/oriolgual/mem0-local/main/install.sh | bash -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/oriolgual/mem0-local/main/install.sh | bash -s -- --with-codex --with-claude
+```
+
+The bootstrapper clones this repo into `~/code/mem0-local` by default, then
+runs `install.py`. Override that location with `MEM0_LOCAL_DIR=/path/to/clone`.
+Set `MEM0_LOCAL_UPDATE=1` to fast-forward an existing clean checkout before
+running the installer.
+
+From a local checkout, run the installer directly:
+
+```bash
+./install.py
+```
+
+Useful non-interactive variants:
+
+```bash
+./install.py --dry-run
+./install.py --non-interactive --user-id "$USER" --provider openai
+./install.py --provider ollama --with-claude --with-codex --with-hooks --with-autostart
+./install.py --skip-server --with-codex
+```
+
+By default, the installer:
+
+- Clones the upstream mem0 server into `~/code/mem0` if needed.
+- Creates or updates `server/.env` with generated local secrets.
+- Creates this repo's `.venv`, installs the MCP shim dependencies, and writes
+  `config.env`.
+- Optionally registers Claude Code MCP, installs Claude Code hooks, configures
+  Codex MCP, creates the macOS LaunchAgent, and enables Ollama mode.
+- Backs up dotfiles before editing them. Use `--no-edit-dotfiles` to print the
+  Claude/Codex config blocks instead.
+
+The installer does not automate the Ollama re-embedding migration from section
+8. That migration changes database tables and should stay an explicit manual
+maintenance task.
+
+The rest of this README is the manual equivalent of the installer workflow and
+the troubleshooting reference.
 
 ## 1. Install mem0 OSS
 

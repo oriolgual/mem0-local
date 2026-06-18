@@ -1,0 +1,119 @@
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import install
+
+
+class InstallHelpersTest(unittest.TestCase):
+    def test_upsert_env_text_replaces_existing_and_appends_missing(self):
+        text = "A=old\n# B=commented\nC=keep\n"
+
+        result = install.upsert_env_text(text, {"A": "new", "B": "added"})
+
+        self.assertEqual(result, "A=new\n# B=commented\nC=keep\nB=added\n")
+
+    def test_replace_managed_block_is_idempotent(self):
+        first = install.replace_managed_block("prefix\n", "# begin", "# end", "# begin\nvalue=1\n# end\n")
+        second = install.replace_managed_block(first, "# begin", "# end", "# begin\nvalue=2\n# end\n")
+
+        self.assertEqual(second, "prefix\n\n# begin\nvalue=2\n# end\n")
+        self.assertEqual(second.count("# begin"), 1)
+
+    def test_render_codex_block_contains_expected_paths_and_env(self):
+        block = install.render_codex_block(Path("/tmp/mem0-local"), "m0sk_key", "http://localhost:8888", "oriol")
+
+        self.assertIn("[mcp_servers.mem0-local]", block)
+        self.assertIn('command = "/tmp/mem0-local/.venv/bin/python"', block)
+        self.assertIn('args = ["/tmp/mem0-local/server.py"]', block)
+        self.assertIn('MEM0_API_KEY = "m0sk_key"', block)
+        self.assertTrue(block.startswith(install.CODEX_BEGIN))
+        self.assertTrue(block.rstrip().endswith(install.CODEX_END))
+
+    def test_render_claude_hooks_preserves_expected_events(self):
+        hooks = install.render_claude_hooks(Path("/tmp/mem0-local"))["hooks"]
+
+        self.assertEqual(set(hooks), {"SessionStart", "UserPromptSubmit", "PreCompact"})
+        self.assertIn("/tmp/mem0-local/hooks/session_start.py", hooks["SessionStart"][0]["hooks"][0]["command"])
+        self.assertEqual(hooks["PreCompact"][0]["hooks"][0]["timeout"], 15)
+
+    def test_extract_api_key_from_json_or_text(self):
+        self.assertEqual(install.extract_api_key(json.dumps({"api_key": "m0sk_json"})), "m0sk_json")
+        self.assertEqual(install.extract_api_key("created key m0sk_text-123"), "m0sk_text-123")
+        self.assertEqual(install.extract_api_key("{}"), "")
+
+    def test_build_config_non_interactive_defaults_are_safe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = install.parse_args(
+                [
+                    "--non-interactive",
+                    "--dry-run",
+                    "--skip-server",
+                    "--skip-shim",
+                    "--user-id",
+                    "oriol",
+                    "--mem0-local-dir",
+                    tmp,
+                ]
+            )
+
+            cfg = install.build_config(ns)
+
+        self.assertEqual(cfg.user_id, "oriol")
+        self.assertEqual(cfg.provider, "openai")
+        self.assertEqual(cfg.bootstrap, "skip")
+        self.assertFalse(cfg.edit_dotfiles)
+        self.assertTrue(cfg.dry_run)
+
+    def test_claude_hook_merge_preserves_unrelated_hook_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": []}]}, "theme": "dark"}))
+            cfg = install.InstallerConfig(
+                mem0_dir=root / "mem0",
+                local_dir=root / "mem0-local",
+                base_url="http://localhost:8888",
+                dashboard_url="http://localhost:3000",
+                user_id="oriol",
+                provider="openai",
+                openai_api_key="",
+                api_key="m0sk_key",
+                admin_email="",
+                admin_password="",
+                admin_name="",
+                bootstrap="skip",
+                container_runtime="docker-desktop",
+                with_claude=False,
+                with_codex=False,
+                with_hooks=True,
+                with_autostart=False,
+                skip_server=True,
+                skip_docker=True,
+                skip_shim=True,
+                skip_venv=True,
+                edit_dotfiles=True,
+                apply_dashboard_patch=False,
+                install_ollama=False,
+                non_interactive=True,
+                dry_run=False,
+                yes=False,
+                claude_settings=settings,
+                claude_instructions=root / "CLAUDE.md",
+                codex_config=root / "config.toml",
+            )
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                install.Installer(cfg).configure_claude_hooks()
+
+            updated = json.loads(settings.read_text())
+        self.assertEqual(updated["theme"], "dark")
+        self.assertIn("Stop", updated["hooks"])
+        self.assertIn("SessionStart", updated["hooks"])
+
+
+if __name__ == "__main__":
+    unittest.main()
