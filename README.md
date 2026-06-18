@@ -83,7 +83,11 @@ curl -fsSL https://raw.githubusercontent.com/oriolgual/mem0-local/main/install.s
 The bootstrapper clones this repo into `~/code/mem0-local` by default, then
 runs `install.py`. Override that location with `MEM0_LOCAL_DIR=/path/to/clone`.
 Set `MEM0_LOCAL_UPDATE=1` to fast-forward an existing clean checkout before
-running the installer.
+running the installer:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/oriolgual/mem0-local/main/install.sh | MEM0_LOCAL_UPDATE=1 bash
+```
 
 From a local checkout, run the installer directly:
 
