@@ -99,7 +99,7 @@ Useful non-interactive variants:
 
 ```bash
 ./install.py --dry-run
-./install.py --non-interactive --user-id "$USER" --provider openai
+OPENAI_API_KEY=sk-... ./install.py --non-interactive --user-id "$USER" --provider openai
 ./install.py --provider ollama --with-claude --with-codex --with-hooks --with-autostart
 ./install.py --skip-server --with-codex
 ```
@@ -119,6 +119,10 @@ The Docker runtime defaults to `auto`: if your active Docker context or
 `DOCKER_HOST` points at Colima, the installer starts Colima before running the
 mem0 compose stack. Override with `--container-runtime docker-desktop` or
 `--container-runtime colima` when needed.
+
+OpenAI mode requires a real `OPENAI_API_KEY` before the stack starts. The
+installer prompts for it interactively; in non-interactive mode, pass
+`--openai-api-key` or export `OPENAI_API_KEY`.
 
 The installer does not automate the Ollama re-embedding migration from section
 8. That migration changes database tables and should stay an explicit manual

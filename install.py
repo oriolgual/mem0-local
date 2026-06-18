@@ -82,6 +82,7 @@ class Installer:
 
     def run(self) -> None:
         self.check_prerequisites()
+        self.validate_provider_config()
         if not self.cfg.skip_server:
             self.ensure_mem0_checkout()
             self.ensure_server_env()
@@ -121,6 +122,15 @@ class Installer:
             self.require_command("brew", optional=True)
         if self.cfg.with_autostart and sys.platform != "darwin":
             raise SystemExit("macOS LaunchAgent autostart is only supported on macOS.")
+
+    def validate_provider_config(self) -> None:
+        if self.cfg.provider != "openai" or self.cfg.dry_run:
+            return
+        if is_placeholder_secret(self.cfg.openai_api_key):
+            raise SystemExit(
+                "OPENAI_API_KEY is required for --provider openai before starting the mem0 stack. "
+                "Pass --openai-api-key, export OPENAI_API_KEY, or choose --provider ollama."
+            )
 
     def ensure_mem0_checkout(self) -> None:
         if (self.cfg.mem0_dir / ".git").exists():
@@ -503,6 +513,15 @@ def existing_or_secret(path: Path, key: str) -> str:
     return secrets.token_urlsafe(48)
 
 
+def is_placeholder_secret(value: str) -> bool:
+    normalized = value.strip().lower()
+    if not normalized:
+        return True
+    if normalized.startswith("<") and normalized.endswith(">"):
+        return True
+    return normalized in {"fake", "fake-key", "fake-vm-key", "test", "changeme", "change-me", "your-key"}
+
+
 def read_text(path: Path) -> str:
     return path.read_text() if path.exists() else ""
 
@@ -735,8 +754,10 @@ def build_config(args: argparse.Namespace) -> InstallerConfig:
         raise SystemExit("--bootstrap must be browser, cli, or skip")
     api_key = args.api_key
     openai_api_key = args.openai_api_key
-    if provider == "openai" and not openai_api_key and not non:
+    while provider == "openai" and is_placeholder_secret(openai_api_key) and not non:
         openai_api_key = prompt("OpenAI API key for upstream mem0 server", "")
+        if is_placeholder_secret(openai_api_key):
+            print("OPENAI_API_KEY is required for OpenAI mode. Choose provider 'ollama' to avoid a cloud key.")
     admin_email = args.admin_email
     admin_password = args.admin_password
     admin_name = args.admin_name

@@ -45,11 +45,41 @@ class InstallHelpersTest(unittest.TestCase):
         self.assertEqual(install.extract_api_key("created key m0sk_text-123"), "m0sk_text-123")
         self.assertEqual(install.extract_api_key("{}"), "")
 
+    def test_is_placeholder_secret(self):
+        self.assertTrue(install.is_placeholder_secret(""))
+        self.assertTrue(install.is_placeholder_secret("<your-provider-key>"))
+        self.assertTrue(install.is_placeholder_secret("fake-vm-key"))
+        self.assertTrue(install.is_placeholder_secret("change-me"))
+        self.assertFalse(install.is_placeholder_secret("sk-realish"))
+
     def test_resolve_container_runtime_auto_detects_colima(self):
         self.assertEqual(install.resolve_container_runtime("auto", docker_context="colima"), "colima")
         self.assertEqual(install.resolve_container_runtime("auto", docker_host="unix:///Users/me/.colima/default/docker.sock"), "colima")
         self.assertEqual(install.resolve_container_runtime("auto", docker_context="desktop-linux"), "docker-desktop")
         self.assertEqual(install.resolve_container_runtime("docker-desktop", docker_context="colima"), "docker-desktop")
+
+    def test_openai_provider_requires_real_key_before_starting_stack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = install.parse_args(
+                [
+                    "--non-interactive",
+                    "--skip-server",
+                    "--skip-shim",
+                    "--user-id",
+                    "oriol",
+                    "--mem0-local-dir",
+                    tmp,
+                    "--provider",
+                    "openai",
+                    "--openai-api-key",
+                    "fake-vm-key",
+                ]
+            )
+            cfg = install.build_config(ns)
+
+        with self.assertRaises(SystemExit) as raised:
+            install.Installer(cfg).validate_provider_config()
+        self.assertIn("OPENAI_API_KEY is required", str(raised.exception))
 
     def test_build_config_non_interactive_defaults_are_safe(self):
         with tempfile.TemporaryDirectory() as tmp:
