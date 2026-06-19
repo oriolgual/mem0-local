@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+from unittest import mock
 import tempfile
 import unittest
 from pathlib import Path
@@ -110,6 +111,32 @@ class InstallHelpersTest(unittest.TestCase):
 
         self.assertEqual(cfg.openai_api_key, "sk-existing")
 
+    def test_browser_bootstrap_prompts_for_mem0_api_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_config(root, bootstrap="browser")
+
+            with mock.patch("install.prompt", return_value="m0sk_from_dashboard"), contextlib.redirect_stdout(io.StringIO()):
+                install.Installer(cfg).bootstrap_admin()
+
+        self.assertEqual(cfg.api_key, "m0sk_from_dashboard")
+
+    def test_write_local_config_preserves_existing_mem0_api_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_dir = root / "mem0-local"
+            local_dir.mkdir()
+            (local_dir / "config.env.example").write_text("MEM0_API_KEY=<your-mem0-api-key>\n")
+            (local_dir / "config.env").write_text("MEM0_API_KEY=m0sk_existing\n")
+            cfg = make_config(root, local_dir=local_dir, api_key="")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                install.Installer(cfg).write_local_config()
+
+            config = install.read_env(local_dir / "config.env")
+        self.assertEqual(config["MEM0_API_KEY"], "m0sk_existing")
+        self.assertEqual(cfg.api_key, "m0sk_existing")
+
     def test_build_config_non_interactive_defaults_are_safe(self):
         with tempfile.TemporaryDirectory() as tmp:
             ns = install.parse_args(
@@ -132,6 +159,19 @@ class InstallHelpersTest(unittest.TestCase):
         self.assertEqual(cfg.bootstrap, "skip")
         self.assertFalse(cfg.edit_dotfiles)
         self.assertTrue(cfg.dry_run)
+
+    def test_build_config_interactive_defaults_to_cli_bootstrap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = install.parse_args(["--mem0-local-dir", tmp, "--openai-api-key", ""])
+            answers = iter(["oriol", "", "", "oriol@example.com", "password", "Oriol", "n", "n", "n"])
+
+            with mock.patch("builtins.input", side_effect=lambda _message: next(answers)), contextlib.redirect_stdout(io.StringIO()):
+                cfg = install.build_config(ns)
+
+        self.assertEqual(cfg.bootstrap, "cli")
+        self.assertEqual(cfg.admin_email, "oriol@example.com")
+        self.assertEqual(cfg.admin_password, "password")
+        self.assertEqual(cfg.admin_name, "Oriol")
 
     def test_claude_hook_merge_preserves_unrelated_hook_events(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -178,6 +218,43 @@ class InstallHelpersTest(unittest.TestCase):
         self.assertEqual(updated["theme"], "dark")
         self.assertIn("Stop", updated["hooks"])
         self.assertIn("SessionStart", updated["hooks"])
+
+
+def make_config(root: Path, **overrides):
+    values = dict(
+        mem0_dir=root / "mem0",
+        local_dir=overrides.pop("local_dir", root / "mem0-local"),
+        base_url="http://localhost:8888",
+        dashboard_url="http://localhost:3000",
+        user_id="oriol",
+        provider="openai",
+        openai_api_key="sk-test",
+        api_key="",
+        admin_email="",
+        admin_password="",
+        admin_name="",
+        bootstrap="skip",
+        container_runtime="docker-desktop",
+        with_claude=False,
+        with_codex=False,
+        with_hooks=False,
+        with_autostart=False,
+        skip_server=True,
+        skip_docker=True,
+        skip_shim=True,
+        skip_venv=True,
+        edit_dotfiles=False,
+        apply_dashboard_patch=False,
+        install_ollama=False,
+        non_interactive=False,
+        dry_run=False,
+        yes=False,
+        claude_settings=root / "settings.json",
+        claude_instructions=root / "CLAUDE.md",
+        codex_config=root / "config.toml",
+    )
+    values.update(overrides)
+    return install.InstallerConfig(**values)
 
 
 if __name__ == "__main__":

@@ -110,6 +110,8 @@ By default, the installer:
 - Creates or updates `server/.env` with generated local secrets.
 - Creates this repo's `.venv`, installs the MCP shim dependencies, and writes
   `config.env`.
+- Creates the first mem0 admin account and API key directly through the
+  upstream CLI bootstrap, then stores the `m0sk_...` key in `config.env`.
 - Optionally registers Claude Code MCP, installs Claude Code hooks, configures
   Codex MCP, creates the macOS LaunchAgent, and enables Ollama mode.
 - Backs up dotfiles before editing them. Use `--no-edit-dotfiles` to print the
@@ -124,6 +126,9 @@ OpenAI mode requires a real `OPENAI_API_KEY` before the stack starts. The
 installer reuses one already present in `~/code/mem0/server/.env`, prompts for
 one interactively when missing, and writes it into the server env. In
 non-interactive mode, pass `--openai-api-key` or export `OPENAI_API_KEY`.
+Use `--bootstrap browser` if you prefer the dashboard setup wizard. In that
+mode, the installer prompts for the dashboard's `m0sk_...` API key and writes it
+into `config.env` before configuring MCP.
 
 The installer does not automate the Ollama re-embedding migration from section
 8. That migration changes database tables and should stay an explicit manual

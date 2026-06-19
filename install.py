@@ -286,12 +286,24 @@ class Installer:
         )
 
     def bootstrap_admin(self) -> None:
-        if self.cfg.api_key:
+        if not is_placeholder_secret(self.cfg.api_key):
+            return
+        existing_key = read_env(self.cfg.local_config).get("MEM0_API_KEY", "")
+        if not is_placeholder_secret(existing_key):
+            self.cfg.api_key = existing_key
+            self.say(f"using MEM0_API_KEY from {self.cfg.local_config}")
             return
         if self.cfg.bootstrap == "skip":
             return
         if self.cfg.bootstrap == "browser":
-            self.say(f"Open {self.cfg.dashboard_url} and create an API key, then add it to config.env.")
+            self.say(f"Open {self.cfg.dashboard_url} and create an API key.")
+            if self.cfg.non_interactive:
+                self.say("MEM0_API_KEY is still needed; rerun interactively or pass --api-key.")
+                return
+            while is_placeholder_secret(self.cfg.api_key):
+                self.cfg.api_key = prompt("Paste the mem0 API key from the dashboard (m0sk_...)", "")
+                if is_placeholder_secret(self.cfg.api_key):
+                    print("MEM0_API_KEY is required for Claude/Codex MCP config. Press Ctrl-C to stop setup.")
             return
         if not (self.cfg.admin_email and self.cfg.admin_password and self.cfg.admin_name):
             self.say("Skipping CLI bootstrap because admin email, password, or name is missing.")
@@ -323,6 +335,9 @@ class Installer:
             else:
                 self.write_text(self.cfg.local_config, "")
             self.chmod(self.cfg.local_config, 0o600)
+        existing_key = read_env(self.cfg.local_config).get("MEM0_API_KEY", "")
+        if is_placeholder_secret(self.cfg.api_key) and not is_placeholder_secret(existing_key):
+            self.cfg.api_key = existing_key
         values = {
             "MEM0_BASE_URL": self.cfg.base_url,
             "MEM0_API_KEY": self.cfg.api_key or "<your-mem0-api-key>",
@@ -763,7 +778,7 @@ def build_config(args: argparse.Namespace) -> InstallerConfig:
     provider = args.provider or ("openai" if non else prompt("LLM/embedder provider (openai or ollama)", "openai"))
     if provider not in {"openai", "ollama"}:
         raise SystemExit("--provider must be openai or ollama")
-    bootstrap = args.bootstrap or ("skip" if non else prompt("Bootstrap admin (browser, cli, skip)", "browser"))
+    bootstrap = args.bootstrap or ("skip" if non else prompt("Bootstrap admin (cli, browser, skip)", "cli"))
     if bootstrap not in {"browser", "cli", "skip"}:
         raise SystemExit("--bootstrap must be browser, cli, or skip")
     api_key = args.api_key
