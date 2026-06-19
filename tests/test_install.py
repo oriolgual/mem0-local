@@ -155,7 +155,7 @@ class InstallHelpersTest(unittest.TestCase):
             cfg = install.build_config(ns)
 
         self.assertEqual(cfg.user_id, "oriol")
-        self.assertEqual(cfg.provider, "openai")
+        self.assertEqual(cfg.provider, "ollama")
         self.assertEqual(cfg.bootstrap, "skip")
         self.assertFalse(cfg.edit_dotfiles)
         self.assertTrue(cfg.dry_run)
@@ -165,13 +165,33 @@ class InstallHelpersTest(unittest.TestCase):
             ns = install.parse_args(["--mem0-local-dir", tmp, "--openai-api-key", ""])
             answers = iter(["oriol", "", "", "oriol@example.com", "password", "Oriol", "n", "n", "n"])
 
-            with mock.patch("builtins.input", side_effect=lambda _message: next(answers)), contextlib.redirect_stdout(io.StringIO()):
+            with (
+                mock.patch("builtins.input", side_effect=lambda _message: next(answers)),
+                mock.patch("install.shutil.which", return_value="/usr/bin/tool"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
                 cfg = install.build_config(ns)
 
         self.assertEqual(cfg.bootstrap, "cli")
+        self.assertEqual(cfg.provider, "ollama")
         self.assertEqual(cfg.admin_email, "oriol@example.com")
         self.assertEqual(cfg.admin_password, "password")
         self.assertEqual(cfg.admin_name, "Oriol")
+
+    def test_interactive_ollama_default_can_offer_homebrew_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = install.parse_args(["--mem0-local-dir", tmp])
+            answers = iter(["oriol", "", "", "oriol@example.com", "password", "Oriol", "n", "n", "n", ""])
+
+            with (
+                mock.patch("builtins.input", side_effect=lambda _message: next(answers)),
+                mock.patch("install.shutil.which", return_value=None),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                cfg = install.build_config(ns)
+
+        self.assertEqual(cfg.provider, "ollama")
+        self.assertTrue(cfg.install_ollama)
 
     def test_claude_hook_merge_preserves_unrelated_hook_events(self):
         with tempfile.TemporaryDirectory() as tmp:

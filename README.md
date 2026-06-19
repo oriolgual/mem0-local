@@ -99,8 +99,9 @@ Useful non-interactive variants:
 
 ```bash
 ./install.py --dry-run
-OPENAI_API_KEY=sk-... ./install.py --non-interactive --user-id "$USER" --provider openai
-./install.py --provider ollama --with-claude --with-codex --with-hooks --with-autostart
+./install.py --non-interactive --user-id "$USER" --install-ollama
+./install.py --with-claude --with-codex --with-hooks --with-autostart
+OPENAI_API_KEY=sk-... ./install.py --provider openai --non-interactive --user-id "$USER"
 ./install.py --skip-server --with-codex
 ```
 
@@ -108,6 +109,7 @@ By default, the installer:
 
 - Clones the upstream mem0 server into `~/code/mem0` if needed.
 - Creates or updates `server/.env` with generated local secrets.
+- Uses Ollama by default for local fact extraction and embeddings.
 - Creates this repo's `.venv`, installs the MCP shim dependencies, and writes
   `config.env`.
 - Creates the first mem0 admin account and API key directly through the
@@ -122,10 +124,15 @@ The Docker runtime defaults to `auto`: if your active Docker context or
 mem0 compose stack. Override with `--container-runtime docker-desktop` or
 `--container-runtime colima` when needed.
 
-OpenAI mode requires a real `OPENAI_API_KEY` before the stack starts. The
-installer reuses one already present in `~/code/mem0/server/.env`, prompts for
-one interactively when missing, and writes it into the server env. In
-non-interactive mode, pass `--openai-api-key` or export `OPENAI_API_KEY`.
+Ollama mode is the default. If `ollama` is not installed during an interactive
+macOS run, the installer asks whether to install and start it with Homebrew. In
+non-interactive mode, pass `--install-ollama` or install Ollama first.
+
+OpenAI mode is still available with `--provider openai`; it requires a real
+`OPENAI_API_KEY` before the stack starts. The installer reuses one already
+present in `~/code/mem0/server/.env`, prompts for one interactively when
+missing, and writes it into the server env. In non-interactive mode, pass
+`--openai-api-key` or export `OPENAI_API_KEY`.
 Use `--bootstrap browser` if you prefer the dashboard setup wizard. In that
 mode, the installer prompts for the dashboard's `m0sk_...` API key and writes it
 into `config.env` before configuring MCP.
@@ -143,7 +150,8 @@ Prerequisites:
 
 - Docker and Docker Compose
 - Python 3.11+
-- One LLM provider key for mem0, such as `OPENAI_API_KEY`
+- Ollama for the default local provider, or one cloud LLM provider key for
+  mem0, such as `OPENAI_API_KEY`, if using `--provider openai`
 - Free local ports `8888` for the API and `3000` for the dashboard
 
 Clone mem0:

@@ -775,7 +775,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def build_config(args: argparse.Namespace) -> InstallerConfig:
     non = args.non_interactive
     user_id = args.user_id or (os.environ.get("USER") or "default" if non else prompt("Memory user id", os.environ.get("USER", "default")))
-    provider = args.provider or ("openai" if non else prompt("LLM/embedder provider (openai or ollama)", "openai"))
+    provider = args.provider or ("ollama" if non else prompt("LLM/embedder provider (ollama or openai)", "ollama"))
     if provider not in {"openai", "ollama"}:
         raise SystemExit("--provider must be openai or ollama")
     bootstrap = args.bootstrap or ("skip" if non else prompt("Bootstrap admin (cli, browser, skip)", "cli"))
@@ -794,6 +794,9 @@ def build_config(args: argparse.Namespace) -> InstallerConfig:
     with_hooks = args.with_hooks or (with_claude and not non and confirm("Install Claude Code hooks?", True))
     with_codex = args.with_codex or (not non and confirm("Configure Codex MCP?", False))
     with_autostart = args.with_autostart or (not non and confirm("Install macOS LaunchAgent autostart?", False))
+    install_ollama = args.install_ollama
+    if provider == "ollama" and not install_ollama and not non and not shutil.which("ollama"):
+        install_ollama = confirm("Install Ollama with Homebrew?", True)
     edit_dotfiles = args.edit_dotfiles
     if args.no_edit_dotfiles:
         edit_dotfiles = False
@@ -827,7 +830,7 @@ def build_config(args: argparse.Namespace) -> InstallerConfig:
         skip_venv=args.skip_venv,
         edit_dotfiles=edit_dotfiles,
         apply_dashboard_patch=args.apply_dashboard_patch,
-        install_ollama=args.install_ollama,
+        install_ollama=install_ollama,
         non_interactive=non,
         dry_run=args.dry_run,
         yes=args.yes,
