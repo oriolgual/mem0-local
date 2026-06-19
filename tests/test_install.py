@@ -58,17 +58,19 @@ class InstallHelpersTest(unittest.TestCase):
         self.assertEqual(install.resolve_container_runtime("auto", docker_context="desktop-linux"), "docker-desktop")
         self.assertEqual(install.resolve_container_runtime("docker-desktop", docker_context="colima"), "docker-desktop")
 
-    def test_openai_provider_requires_real_key_before_starting_stack(self):
+    def test_openai_provider_requires_real_key_before_starting_stack_in_non_interactive_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
             ns = install.parse_args(
                 [
                     "--non-interactive",
-                    "--skip-server",
                     "--skip-shim",
                     "--user-id",
                     "oriol",
                     "--mem0-local-dir",
                     tmp,
+                    "--mem0-dir",
+                    str(root / "mem0"),
                     "--provider",
                     "openai",
                     "--openai-api-key",
@@ -78,8 +80,35 @@ class InstallHelpersTest(unittest.TestCase):
             cfg = install.build_config(ns)
 
         with self.assertRaises(SystemExit) as raised:
-            install.Installer(cfg).validate_provider_config()
+            install.Installer(cfg).ensure_provider_config()
         self.assertIn("OPENAI_API_KEY is required", str(raised.exception))
+
+    def test_openai_provider_reuses_existing_server_env_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server_dir = root / "mem0" / "server"
+            server_dir.mkdir(parents=True)
+            (server_dir / ".env").write_text("OPENAI_API_KEY=sk-existing\n")
+            ns = install.parse_args(
+                [
+                    "--non-interactive",
+                    "--skip-shim",
+                    "--user-id",
+                    "oriol",
+                    "--mem0-local-dir",
+                    tmp,
+                    "--mem0-dir",
+                    str(root / "mem0"),
+                    "--provider",
+                    "openai",
+                ]
+            )
+            cfg = install.build_config(ns)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                install.Installer(cfg).ensure_provider_config()
+
+        self.assertEqual(cfg.openai_api_key, "sk-existing")
 
     def test_build_config_non_interactive_defaults_are_safe(self):
         with tempfile.TemporaryDirectory() as tmp:

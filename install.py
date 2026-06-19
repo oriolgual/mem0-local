@@ -82,9 +82,9 @@ class Installer:
 
     def run(self) -> None:
         self.check_prerequisites()
-        self.validate_provider_config()
         if not self.cfg.skip_server:
             self.ensure_mem0_checkout()
+            self.ensure_provider_config()
             self.ensure_server_env()
             if self.cfg.apply_dashboard_patch:
                 self.apply_dashboard_patch()
@@ -123,14 +123,28 @@ class Installer:
         if self.cfg.with_autostart and sys.platform != "darwin":
             raise SystemExit("macOS LaunchAgent autostart is only supported on macOS.")
 
-    def validate_provider_config(self) -> None:
+    def ensure_provider_config(self) -> None:
         if self.cfg.provider != "openai" or self.cfg.dry_run:
             return
-        if is_placeholder_secret(self.cfg.openai_api_key):
+        if not is_placeholder_secret(self.cfg.openai_api_key):
+            return
+
+        existing_key = read_env(self.cfg.server_env).get("OPENAI_API_KEY", "")
+        if not is_placeholder_secret(existing_key):
+            self.cfg.openai_api_key = existing_key
+            self.say(f"using OPENAI_API_KEY from {self.cfg.server_env}")
+            return
+
+        if self.cfg.non_interactive:
             raise SystemExit(
                 "OPENAI_API_KEY is required for --provider openai before starting the mem0 stack. "
                 "Pass --openai-api-key, export OPENAI_API_KEY, or choose --provider ollama."
             )
+
+        while is_placeholder_secret(self.cfg.openai_api_key):
+            self.cfg.openai_api_key = prompt("OpenAI API key for upstream mem0 server", "")
+            if is_placeholder_secret(self.cfg.openai_api_key):
+                print("OPENAI_API_KEY is required for OpenAI mode. Choose provider 'ollama' to avoid a cloud key.")
 
     def ensure_mem0_checkout(self) -> None:
         if (self.cfg.mem0_dir / ".git").exists():
@@ -754,10 +768,6 @@ def build_config(args: argparse.Namespace) -> InstallerConfig:
         raise SystemExit("--bootstrap must be browser, cli, or skip")
     api_key = args.api_key
     openai_api_key = args.openai_api_key
-    while provider == "openai" and is_placeholder_secret(openai_api_key) and not non:
-        openai_api_key = prompt("OpenAI API key for upstream mem0 server", "")
-        if is_placeholder_secret(openai_api_key):
-            print("OPENAI_API_KEY is required for OpenAI mode. Choose provider 'ollama' to avoid a cloud key.")
     admin_email = args.admin_email
     admin_password = args.admin_password
     admin_name = args.admin_name

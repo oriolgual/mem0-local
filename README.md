@@ -121,8 +121,9 @@ mem0 compose stack. Override with `--container-runtime docker-desktop` or
 `--container-runtime colima` when needed.
 
 OpenAI mode requires a real `OPENAI_API_KEY` before the stack starts. The
-installer prompts for it interactively; in non-interactive mode, pass
-`--openai-api-key` or export `OPENAI_API_KEY`.
+installer reuses one already present in `~/code/mem0/server/.env`, prompts for
+one interactively when missing, and writes it into the server env. In
+non-interactive mode, pass `--openai-api-key` or export `OPENAI_API_KEY`.
 
 The installer does not automate the Ollama re-embedding migration from section
 8. That migration changes database tables and should stay an explicit manual
