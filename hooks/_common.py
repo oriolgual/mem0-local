@@ -33,10 +33,28 @@ def load_config() -> dict[str, str]:
     return cfg
 
 
+def _main_worktree_root(cwd: str) -> str:
+    """Return the main worktree root; falls back to cwd if not a git repo."""
+    import subprocess
+    try:
+        out = subprocess.check_output(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=cwd, stderr=subprocess.DEVNULL, text=True,
+        )
+        # First entry is always the main worktree
+        for line in out.splitlines():
+            if line.startswith("worktree "):
+                return line[len("worktree "):]
+    except Exception:
+        pass
+    return cwd
+
+
 def project_id_from_cwd(cwd: str | None) -> str:
     if not cwd:
         cwd = os.getcwd()
-    base = Path(cwd).resolve().name or "default"
+    root = _main_worktree_root(str(Path(cwd).resolve()))
+    base = Path(root).name or "default"
     return "proj-" + re.sub(r"[^a-zA-Z0-9_-]+", "-", base)[:48].strip("-").lower()
 
 
