@@ -152,6 +152,61 @@ class InstallHelpersTest(unittest.TestCase):
             environment = install.read_env(cfg.server_env)
         self.assertEqual(environment["MEM0_DEFAULT_EMBEDDER_MODEL"], "bge-m3")
         self.assertEqual(environment["MEM0_EMBEDDER_DIMS"], "1024")
+        self.assertEqual(environment["POSTGRES_HOST"], "postgres")
+        self.assertEqual(environment["POSTGRES_DB"], "postgres")
+        self.assertEqual(environment["POSTGRES_USER"], "postgres")
+
+    def test_pg15_upgrade_preserves_legacy_hardcoded_postgres_password(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_config(root, provider="ollama", openai_api_key="")
+            cfg.server_dir.mkdir(parents=True)
+            (cfg.server_dir / ".env.example").write_text("")
+            installer = install.Installer(cfg)
+            installer.legacy_postgres_password = "postgres"
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                installer.ensure_server_env()
+
+            environment = install.read_env(cfg.server_env)
+
+        self.assertEqual(environment["POSTGRES_PASSWORD"], "postgres")
+
+    def test_sensitive_server_files_are_excluded_from_docker_build_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_config(root)
+            cfg.mem0_dir.mkdir()
+            installer = install.Installer(cfg)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                installer.ensure_sensitive_files_ignored()
+                installer.ensure_sensitive_files_ignored()
+
+            dockerignore = (cfg.mem0_dir / ".dockerignore").read_text()
+
+        self.assertIn("server/.env", dockerignore)
+        self.assertIn("server/backups/", dockerignore)
+        self.assertIn("server/*.sql", dockerignore)
+        self.assertEqual(dockerignore.count(install.DOCKERIGNORE_BEGIN), 1)
+
+    def test_server_env_backup_is_private_and_outside_docker_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_config(root)
+            cfg.server_dir.mkdir(parents=True)
+            cfg.server_env.write_text("JWT_SECRET=sensitive\n")
+            cfg.server_env.chmod(0o644)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                install.Installer(cfg).backup(cfg.server_env)
+
+            backups = list((cfg.backup_dir / "managed-files").glob("server__.env.bak.*"))
+            backup_count = len(backups)
+            backup_mode = backups[0].stat().st_mode & 0o777
+
+        self.assertEqual(backup_count, 1)
+        self.assertEqual(backup_mode, 0o600)
 
     def test_existing_ollama_embedder_is_preserved_until_reembedded(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -248,6 +303,68 @@ class InstallHelpersTest(unittest.TestCase):
         self.assertEqual(cfg.bootstrap, "skip")
         self.assertFalse(cfg.edit_dotfiles)
         self.assertTrue(cfg.dry_run)
+        self.assertFalse(cfg.upgrade_mem0)
+
+    def test_upgrade_mem0_requires_managed_server_and_docker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp), upgrade_mem0=True, skip_server=True, skip_docker=True)
+
+            with self.assertRaises(SystemExit) as raised:
+                install.Installer(cfg).check_prerequisites()
+
+        self.assertIn("--upgrade-mem0 requires", str(raised.exception))
+
+    def test_upgrade_refuses_untracked_files_that_upstream_would_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            installer = install.Installer(make_config(Path(tmp), upgrade_mem0=True))
+            installer.mem0_revision_before = "old"
+            installer.mem0_revision_after = "new"
+
+            def git_output(*args):
+                if args == ("diff", "--name-only"):
+                    return ""
+                if args == ("ls-files", "--others", "--exclude-standard"):
+                    return "server/new-upstream-file.py\n"
+                if args == ("diff", "--name-only", "old", "new"):
+                    return "server/new-upstream-file.py\n"
+                raise AssertionError(args)
+
+            with (
+                mock.patch.object(installer, "git_output", side_effect=git_output),
+                self.assertRaises(SystemExit) as raised,
+            ):
+                installer.validate_managed_checkout_changes(source_changed=True)
+
+        self.assertIn("untracked files collide", str(raised.exception))
+
+    def test_upgrade_start_restores_before_starting_and_verifies_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_config(root, skip_server=False, skip_docker=False, upgrade_mem0=True)
+            installer = install.Installer(cfg)
+            installer.cluster_backup = root / "cluster.sql"
+            installer.postgres_major_upgrade = True
+            installer.upgrade_memory_count = 12
+            events = []
+
+            with (
+                mock.patch.object(installer, "ensure_container_runtime"),
+                mock.patch.object(
+                    installer,
+                    "restore_cluster_for_postgres_upgrade",
+                    side_effect=lambda: events.append("restore"),
+                ),
+                mock.patch.object(
+                    installer,
+                    "run_cmd",
+                    side_effect=lambda *args, **kwargs: events.append("start") or "",
+                ),
+                mock.patch.object(installer, "memory_count", return_value=12),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                installer.start_stack()
+
+        self.assertEqual(events, ["restore", "start"])
 
     def test_build_config_interactive_defaults_to_cli_bootstrap(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -290,6 +407,7 @@ class InstallHelpersTest(unittest.TestCase):
             cfg = install.InstallerConfig(
                 mem0_dir=root / "mem0",
                 local_dir=root / "mem0-local",
+                backup_dir=root / "backups",
                 base_url="http://localhost:8888",
                 dashboard_url="http://localhost:3000",
                 user_id="oriol",
@@ -313,6 +431,7 @@ class InstallHelpersTest(unittest.TestCase):
                 apply_dashboard_patch=False,
                 install_ollama=False,
                 migrate_embedder=False,
+                upgrade_mem0=False,
                 non_interactive=True,
                 dry_run=False,
                 yes=False,
@@ -334,6 +453,7 @@ def make_config(root: Path, **overrides):
     values = dict(
         mem0_dir=root / "mem0",
         local_dir=overrides.pop("local_dir", root / "mem0-local"),
+        backup_dir=overrides.pop("backup_dir", root / "backups"),
         base_url="http://localhost:8888",
         dashboard_url="http://localhost:3000",
         user_id="oriol",
@@ -357,6 +477,7 @@ def make_config(root: Path, **overrides):
         apply_dashboard_patch=False,
         install_ollama=False,
         migrate_embedder=False,
+        upgrade_mem0=False,
         non_interactive=False,
         dry_run=False,
         yes=False,

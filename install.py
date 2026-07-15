@@ -27,12 +27,15 @@ CODEX_BEGIN = "# >>> mem0-local managed block >>>"
 CODEX_END = "# <<< mem0-local managed block <<<"
 CLAUDE_INSTRUCTION_BEGIN = "<!-- mem0-local managed block -->"
 CLAUDE_INSTRUCTION_END = "<!-- /mem0-local managed block -->"
+DOCKERIGNORE_BEGIN = "# >>> mem0-local sensitive files >>>"
+DOCKERIGNORE_END = "# <<< mem0-local sensitive files <<<"
 
 
 @dataclass
 class InstallerConfig:
     mem0_dir: Path
     local_dir: Path
+    backup_dir: Path
     base_url: str
     dashboard_url: str
     user_id: str
@@ -56,6 +59,7 @@ class InstallerConfig:
     apply_dashboard_patch: bool
     install_ollama: bool
     migrate_embedder: bool
+    upgrade_mem0: bool
     non_interactive: bool
     dry_run: bool
     yes: bool
@@ -83,13 +87,22 @@ class InstallerConfig:
 class Installer:
     def __init__(self, cfg: InstallerConfig):
         self.cfg = cfg
+        self.cluster_backup: Path | None = None
+        self.upgrade_memory_count: int | None = None
+        self.postgres_major_upgrade = False
+        self.legacy_postgres_password = ""
+        self.mem0_revision_before = ""
+        self.mem0_revision_after = ""
 
     def run(self) -> None:
         self.check_prerequisites()
         if not self.cfg.skip_server:
             self.ensure_mem0_checkout()
+            if self.cfg.upgrade_mem0:
+                self.prepare_mem0_upgrade()
             self.ensure_provider_config()
             self.ensure_server_env()
+            self.ensure_sensitive_files_ignored()
             if self.cfg.apply_dashboard_patch:
                 self.apply_dashboard_patch()
             if self.cfg.provider == "ollama":
@@ -119,6 +132,8 @@ class Installer:
             self.cfg.provider != "ollama" or self.cfg.skip_server or self.cfg.skip_docker
         ):
             raise SystemExit("--migrate-embedder requires the Ollama provider and a managed Docker server")
+        if self.cfg.upgrade_mem0 and (self.cfg.skip_server or self.cfg.skip_docker):
+            raise SystemExit("--upgrade-mem0 requires a managed Docker server")
         if not self.cfg.skip_server:
             self.require_command("git")
             if not self.cfg.skip_docker:
@@ -162,6 +177,247 @@ class Installer:
             return
         self.run_cmd(["git", "clone", MEM0_REPO, str(self.cfg.mem0_dir)])
 
+    def prepare_mem0_upgrade(self) -> None:
+        """Back up a live install and fast-forward the upstream checkout."""
+        self.ensure_container_runtime()
+        self.run_cmd(["git", "fetch", "origin", "--prune"], cwd=self.cfg.mem0_dir)
+        self.mem0_revision_before = self.git_output("rev-parse", "HEAD").strip()
+        self.mem0_revision_after = self.git_output("rev-parse", "origin/main").strip()
+        if not self.mem0_revision_after:
+            raise SystemExit("Could not resolve origin/main in the mem0 checkout")
+        ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", self.mem0_revision_before, self.mem0_revision_after],
+            cwd=str(self.cfg.mem0_dir),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if ancestor.returncode != 0:
+            raise SystemExit(
+                "The mem0 checkout cannot fast-forward to origin/main. "
+                "Move custom commits to a fork before using --upgrade-mem0."
+            )
+
+        target_compose = self.git_output("show", "origin/main:server/docker-compose.yaml")
+        target_match = re.search(r"pgvector/pgvector:pg(\d+)", target_compose)
+        target_postgres_major = int(target_match.group(1)) if target_match else 0
+        source_changed = self.mem0_revision_before != self.mem0_revision_after
+        self.validate_managed_checkout_changes(source_changed=source_changed)
+
+        if self.cfg.dry_run:
+            self.say("DRY RUN: would inspect the running PostgreSQL major version")
+            self.say("DRY RUN: would stop writes and create a verified full-cluster SQL backup")
+            if source_changed:
+                self.say(
+                    f"DRY RUN: would fast-forward mem0 {self.mem0_revision_before[:12]} -> "
+                    f"{self.mem0_revision_after[:12]} and reapply managed Ollama patches"
+                )
+            self.say("DRY RUN: would migrate and restore PostgreSQL if the upstream image changes major version")
+            return
+
+        self.ensure_postgres_running()
+        current_postgres_major = int(self.postgres_query("SHOW server_version_num;")) // 10000
+        if target_postgres_major and current_postgres_major > target_postgres_major:
+            raise SystemExit(
+                f"Refusing to downgrade PostgreSQL {current_postgres_major} -> {target_postgres_major}"
+            )
+        self.postgres_major_upgrade = bool(
+            target_postgres_major and current_postgres_major < target_postgres_major
+        )
+        if current_postgres_major == 15 and self.postgres_major_upgrade:
+            # The retired ankane compose file hardcoded postgres/postgres.
+            self.legacy_postgres_password = "postgres"
+
+        if not source_changed and not self.postgres_major_upgrade:
+            self.say(f"mem0 upstream is already current at {self.mem0_revision_before[:12]}")
+            return
+
+        self.say("stopping API and dashboard so the cluster backup is write-consistent")
+        self.compose("stop", "mem0", "mem0-dashboard", check=False)
+        self.upgrade_memory_count = self.memory_count()
+        self.cluster_backup = self.dump_cluster()
+        self.compose("down")
+
+        if source_changed:
+            self.remove_managed_checkout_changes()
+            self.run_cmd(["git", "merge", "--ff-only", "origin/main"], cwd=self.cfg.mem0_dir)
+            self.say(
+                f"updated mem0 source {self.mem0_revision_before[:12]} -> {self.mem0_revision_after[:12]}"
+            )
+        if self.postgres_major_upgrade:
+            self.say(
+                f"PostgreSQL {current_postgres_major} -> {target_postgres_major} requires dump/restore; "
+                "the old volume is retained until restore starts"
+            )
+
+    def git_output(self, *args: str) -> str:
+        if not self.cfg.dry_run:
+            return self.run_cmd(["git", *args], cwd=self.cfg.mem0_dir, capture=True)
+        result = subprocess.run(
+            ["git", *args],
+            cwd=str(self.cfg.mem0_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise SystemExit(f"Read-only git command failed during dry run: git {' '.join(args)}\n{result.stdout}")
+        return result.stdout
+
+    def validate_managed_checkout_changes(self, *, source_changed: bool) -> None:
+        changed = {
+            line.strip()
+            for line in self.git_output("diff", "--name-only").splitlines()
+            if line.strip()
+        }
+        if not source_changed:
+            if changed:
+                self.say("mem0 source is current; leaving its existing managed patches in place")
+            return
+
+        untracked = {
+            line.strip()
+            for line in self.git_output("ls-files", "--others", "--exclude-standard").splitlines()
+            if line.strip()
+        }
+        target_changes = {
+            line.strip()
+            for line in self.git_output(
+                "diff", "--name-only", self.mem0_revision_before, self.mem0_revision_after
+            ).splitlines()
+            if line.strip()
+        }
+        collisions = sorted(untracked & target_changes)
+        if collisions:
+            raise SystemExit(
+                "Refusing to upgrade because untracked files collide with upstream changes: "
+                + ", ".join(collisions)
+            )
+        if not changed:
+            return
+
+        allowed = {"server/main.py", "server/dashboard/Dockerfile"}
+        unknown = sorted(changed - allowed)
+        if unknown:
+            raise SystemExit(
+                "Refusing to upgrade a mem0 checkout with unrecognized tracked changes: "
+                + ", ".join(unknown)
+            )
+
+        if "server/main.py" in changed:
+            patch_file = self.cfg.local_dir / "ollama" / "mem0-server-ollama.patch"
+            result = subprocess.run(
+                ["git", "apply", "--reverse", "--check", str(patch_file)],
+                cwd=str(self.cfg.mem0_dir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            if result.returncode != 0:
+                raise SystemExit(
+                    "server/main.py contains changes other than the managed Ollama patch; "
+                    "refusing to discard them.\n" + result.stdout
+                )
+
+        if "server/dashboard/Dockerfile" in changed:
+            upstream = self.git_output("show", "HEAD:server/dashboard/Dockerfile")
+            old = "corepack enable pnpm && pnpm i"
+            managed = upstream.replace(
+                old,
+                "corepack enable && corepack prepare pnpm@10.15.0 --activate && pnpm i",
+            )
+            if read_text(self.cfg.server_dir / "dashboard" / "Dockerfile") != managed:
+                raise SystemExit(
+                    "server/dashboard/Dockerfile contains changes other than the legacy managed pnpm patch; "
+                    "refusing to discard them."
+                )
+
+    def remove_managed_checkout_changes(self) -> None:
+        changed = set(self.git_output("diff", "--name-only").splitlines())
+        if "server/main.py" in changed:
+            patch_file = self.cfg.local_dir / "ollama" / "mem0-server-ollama.patch"
+            self.run_cmd(["git", "apply", "--reverse", str(patch_file)], cwd=self.cfg.mem0_dir)
+        if "server/dashboard/Dockerfile" in changed:
+            upstream = self.git_output("show", "HEAD:server/dashboard/Dockerfile")
+            self.write_text(self.cfg.server_dir / "dashboard" / "Dockerfile", upstream)
+        remaining = self.git_output("diff", "--name-only").strip()
+        if remaining:
+            raise SystemExit(f"Managed patch cleanup left tracked changes behind:\n{remaining}")
+
+    def ensure_postgres_running(self) -> None:
+        services = self.compose("ps", "--status", "running", "--services", capture=True, check=False)
+        if "postgres" not in services.splitlines():
+            self.compose("up", "-d", "postgres")
+        self.wait_for_postgres()
+
+    def wait_for_postgres(self, timeout: int = 90) -> None:
+        if self.cfg.dry_run:
+            self.say(f"DRY RUN: wait up to {timeout}s for Postgres")
+            return
+        deadline = time.monotonic() + timeout
+        command = [
+            "docker",
+            "compose",
+            "exec",
+            "-T",
+            "postgres",
+            "pg_isready",
+            "-q",
+            "-U",
+            self.postgres_setting("POSTGRES_USER", "postgres"),
+        ]
+        while time.monotonic() < deadline:
+            result = subprocess.run(
+                command,
+                cwd=str(self.cfg.server_dir),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if result.returncode == 0:
+                return
+            time.sleep(2)
+        raise SystemExit(f"Postgres did not become ready within {timeout} seconds")
+
+    def dump_cluster(self) -> Path:
+        timestamp = time.strftime("%Y%m%d%H%M%S")
+        backup = self.cfg.backup_dir / f"mem0_cluster_pre_upgrade_{timestamp}.sql"
+        command = [
+            "docker",
+            "compose",
+            "exec",
+            "-T",
+            "postgres",
+            "pg_dumpall",
+            "-U",
+            self.postgres_setting("POSTGRES_USER", "postgres"),
+        ]
+        display = " ".join(shell_quote(part) for part in command)
+        self.say(("DRY RUN: " if self.cfg.dry_run else "") + f"{display} > {backup}")
+        if self.cfg.dry_run:
+            return backup
+
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        backup.parent.chmod(0o700)
+        with backup.open("w") as output:
+            result = subprocess.run(
+                command,
+                cwd=str(self.cfg.server_dir),
+                stdout=output,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+        if result.returncode != 0:
+            backup.unlink(missing_ok=True)
+            raise SystemExit(f"Full cluster backup failed ({result.returncode}): {result.stderr}")
+        contents = backup.read_text(errors="replace")
+        if backup.stat().st_size < 1024 or "PostgreSQL database cluster dump" not in contents:
+            backup.unlink(missing_ok=True)
+            raise SystemExit("Full cluster backup did not pass format and size checks")
+        backup.chmod(0o600)
+        self.say(f"verified full cluster backup: {backup} ({backup.stat().st_size} bytes)")
+        return backup
+
     def ensure_server_env(self) -> None:
         example = self.cfg.server_dir / ".env.example"
         if not example.exists():
@@ -175,8 +431,16 @@ class Installer:
             self.copy_file(example, self.cfg.server_env)
             self.chmod(self.cfg.server_env, 0o600)
 
+        postgres_password = existing_environment.get("POSTGRES_PASSWORD", "")
+        if is_placeholder_secret(postgres_password):
+            postgres_password = self.legacy_postgres_password or secrets.token_urlsafe(48)
         values = {
-            "POSTGRES_PASSWORD": existing_or_secret(self.cfg.server_env, "POSTGRES_PASSWORD"),
+            "POSTGRES_HOST": existing_environment.get("POSTGRES_HOST") or "postgres",
+            "POSTGRES_PORT": existing_environment.get("POSTGRES_PORT") or "5432",
+            "POSTGRES_DB": existing_environment.get("POSTGRES_DB") or "postgres",
+            "POSTGRES_USER": existing_environment.get("POSTGRES_USER") or "postgres",
+            "POSTGRES_PASSWORD": postgres_password,
+            "POSTGRES_COLLECTION_NAME": existing_environment.get("POSTGRES_COLLECTION_NAME") or "memories",
             "JWT_SECRET": existing_or_secret(self.cfg.server_env, "JWT_SECRET"),
             "ADMIN_API_KEY": existing_or_secret(self.cfg.server_env, "ADMIN_API_KEY"),
         }
@@ -203,11 +467,31 @@ class Installer:
         else:
             values["OPENAI_API_KEY"] = self.cfg.openai_api_key
         self.upsert_env(self.cfg.server_env, values)
+        self.chmod(self.cfg.server_env, 0o600)
+
+    def ensure_sensitive_files_ignored(self) -> None:
+        dockerignore = self.cfg.mem0_dir / ".dockerignore"
+        block = f"""{DOCKERIGNORE_BEGIN}
+server/.env
+server/.env.bak.*
+server/backups/
+server/*.bak.*
+server/*.sql
+server/*.dump
+server/*.backup
+server/history/
+{DOCKERIGNORE_END}
+"""
+        self.update_managed_block(dockerignore, DOCKERIGNORE_BEGIN, DOCKERIGNORE_END, block)
 
     def apply_dashboard_patch(self) -> None:
         dockerfile = self.cfg.server_dir / "dashboard" / "Dockerfile"
         if not dockerfile.exists():
             self.say(f"dashboard Dockerfile not found, skipping patch: {dockerfile}")
+            return
+        package_json = self.cfg.server_dir / "dashboard" / "package.json"
+        if '"packageManager": "pnpm@' in read_text(package_json):
+            self.say("upstream pins pnpm in package.json; legacy dashboard patch is not needed")
             return
         old = "corepack enable pnpm && pnpm i"
         new = "corepack enable && corepack prepare pnpm@10.15.0 --activate && pnpm i"
@@ -232,6 +516,8 @@ class Installer:
             self.say("ollama CLI not found; install Ollama and pull bge-m3 and llama3.1:8b")
 
         patch_file = self.cfg.local_dir / "ollama" / "mem0-server-ollama.patch"
+        if not patch_file.exists() and self.cfg.upgrade_mem0:
+            raise SystemExit(f"Managed Ollama server patch is missing: {patch_file}")
         if patch_file.exists() and not self.cfg.dry_run and self.cfg.mem0_dir.exists():
             check = subprocess.run(
                 ["git", "-C", str(self.cfg.mem0_dir), "apply", "--check", str(patch_file)],
@@ -242,7 +528,21 @@ class Installer:
             if check.returncode == 0:
                 self.run_cmd(["git", "-C", str(self.cfg.mem0_dir), "apply", str(patch_file)])
             else:
-                self.say("Ollama patch does not apply cleanly; it may already be applied or upstream changed")
+                reverse = subprocess.run(
+                    ["git", "-C", str(self.cfg.mem0_dir), "apply", "--reverse", "--check", str(patch_file)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                if reverse.returncode == 0:
+                    self.say("Ollama server patch already applied")
+                elif self.cfg.upgrade_mem0:
+                    raise SystemExit(
+                        "Ollama server patch no longer applies to upgraded Mem0; refusing to start "
+                        "with an unverified provider configuration.\n" + check.stderr
+                    )
+                else:
+                    self.say("Ollama patch does not apply cleanly; it may already be applied or upstream changed")
         elif patch_file.exists():
             self.say(f"DRY RUN: git -C {self.cfg.mem0_dir} apply {patch_file}")
         self.copy_file(
@@ -278,7 +578,62 @@ class Installer:
 
     def start_stack(self) -> None:
         self.ensure_container_runtime()
+        if self.cluster_backup and self.postgres_major_upgrade:
+            self.restore_cluster_for_postgres_upgrade()
         self.run_cmd(["make", "up"], cwd=self.cfg.server_dir)
+        if self.cluster_backup and self.upgrade_memory_count is not None:
+            restored = self.memory_count()
+            if restored != self.upgrade_memory_count:
+                raise SystemExit(
+                    f"Upgrade verification failed: expected {self.upgrade_memory_count} memories, found {restored}"
+                )
+            self.say(f"verified memory row count after upgrade: {restored}")
+
+    def restore_cluster_for_postgres_upgrade(self) -> None:
+        if self.cluster_backup is None:
+            raise SystemExit("PostgreSQL upgrade restore requested without a cluster backup")
+        self.say("removing the incompatible old PostgreSQL volume after the verified backup")
+        self.compose("down", "-v")
+        self.compose("up", "-d", "postgres")
+        self.wait_for_postgres()
+        command = [
+            "docker",
+            "compose",
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-U",
+            self.postgres_setting("POSTGRES_USER", "postgres"),
+            "-d",
+            "postgres",
+        ]
+        display = " ".join(shell_quote(part) for part in command)
+        self.say(f"{display} < {self.cluster_backup}")
+        if self.cfg.dry_run:
+            return
+        with self.cluster_backup.open() as source:
+            result = subprocess.run(
+                command,
+                cwd=str(self.cfg.server_dir),
+                stdin=source,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+        if result.returncode != 0:
+            output = result.stdout[-8000:] if result.stdout else ""
+            raise SystemExit(
+                f"PostgreSQL cluster restore failed ({result.returncode}). "
+                f"The verified backup remains at {self.cluster_backup}.\n{output}"
+            )
+        restored = self.memory_count()
+        if self.upgrade_memory_count is not None and restored != self.upgrade_memory_count:
+            raise SystemExit(
+                f"PostgreSQL restore row-count mismatch: expected {self.upgrade_memory_count}, found {restored}"
+            )
+        self.say(f"restored full PostgreSQL cluster; memories={restored}")
 
     def compose(self, *args: str, capture: bool = False, check: bool = True) -> str:
         return self.run_cmd(
@@ -288,7 +643,10 @@ class Installer:
             check=check,
         )
 
-    def postgres_query(self, statement: str) -> str:
+    def postgres_setting(self, key: str, default: str) -> str:
+        return read_env(self.cfg.server_env).get(key) or default
+
+    def postgres_query(self, statement: str, *, database: str | None = None) -> str:
         return self.compose(
             "exec",
             "-T",
@@ -297,18 +655,22 @@ class Installer:
             "-v",
             "ON_ERROR_STOP=1",
             "-U",
-            "postgres",
+            self.postgres_setting("POSTGRES_USER", "postgres"),
             "-d",
-            "postgres",
+            database or self.postgres_setting("POSTGRES_DB", "postgres"),
             "-At",
             "-c",
             statement,
             capture=True,
         ).strip()
 
+    def memory_count(self) -> int:
+        exists = self.postgres_query("SELECT to_regclass('public.memories') IS NOT NULL;")
+        return int(self.postgres_query("SELECT count(*) FROM memories;")) if exists == "t" else 0
+
     def dump_memories(self) -> Path:
         timestamp = time.strftime("%Y%m%d%H%M%S")
-        backup = self.cfg.server_dir / "backups" / f"memories_pre_bge_{timestamp}.sql"
+        backup = self.cfg.backup_dir / f"memories_pre_bge_{timestamp}.sql"
         command = [
             "docker",
             "compose",
@@ -317,9 +679,9 @@ class Installer:
             "postgres",
             "pg_dump",
             "-U",
-            "postgres",
+            self.postgres_setting("POSTGRES_USER", "postgres"),
             "-d",
-            "postgres",
+            self.postgres_setting("POSTGRES_DB", "postgres"),
             "-t",
             "memories",
         ]
@@ -329,6 +691,7 @@ class Installer:
             return backup
 
         backup.parent.mkdir(parents=True, exist_ok=True)
+        backup.parent.chmod(0o700)
         with backup.open("w") as output:
             result = subprocess.run(
                 command,
@@ -686,6 +1049,9 @@ class Installer:
         if dest.exists() and not overwrite:
             self.say(f"exists: {dest}")
             return
+        if dest.exists() and src.exists() and src.read_bytes() == dest.read_bytes():
+            self.say(f"current: {dest}")
+            return
         if dest.exists():
             self.backup(dest)
         self.say(("DRY RUN: " if self.cfg.dry_run else "") + f"copy {src} -> {dest}")
@@ -709,10 +1075,22 @@ class Installer:
     def backup(self, path: Path) -> None:
         if not path.exists():
             return
-        backup = path.with_name(f"{path.name}.bak.{time.strftime('%Y%m%d%H%M%S')}")
+        timestamp = time.strftime("%Y%m%d%H%M%S")
+        try:
+            relative = path.resolve().relative_to(self.cfg.mem0_dir.resolve())
+        except ValueError:
+            backup = path.with_name(f"{path.name}.bak.{timestamp}")
+        else:
+            slug = "__".join(relative.parts)
+            backup = self.cfg.backup_dir / "managed-files" / f"{slug}.bak.{timestamp}"
         self.say(("DRY RUN: " if self.cfg.dry_run else "") + f"backup {path} -> {backup}")
         if not self.cfg.dry_run:
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            if self.cfg.backup_dir.exists():
+                self.cfg.backup_dir.chmod(0o700)
             shutil.copy2(path, backup)
+            if path == self.cfg.server_env:
+                backup.chmod(0o600)
 
     def upsert_env(self, path: Path, values: dict[str, str]) -> None:
         original = read_text(path) if path.exists() else ""
@@ -939,6 +1317,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Install the local mem0 MCP setup described in README.md.")
     parser.add_argument("--mem0-dir", default=str(Path.home() / "code" / "mem0"))
     parser.add_argument("--mem0-local-dir", default=str(Path(__file__).resolve().parent))
+    parser.add_argument(
+        "--backup-dir",
+        default=os.environ.get(
+            "MEM0_LOCAL_BACKUP_DIR",
+            str(Path.home() / ".local" / "share" / "mem0-local" / "backups"),
+        ),
+    )
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--dashboard-url", default=DEFAULT_DASHBOARD_URL)
     parser.add_argument("--user-id", default="")
@@ -966,6 +1351,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--migrate-embedder",
         action="store_true",
         help="Back up and migrate an existing Ollama memory collection to BGE-M3",
+    )
+    parser.add_argument(
+        "--upgrade-mem0",
+        action="store_true",
+        help="Back up the full cluster, fast-forward upstream mem0, and migrate PostgreSQL if required",
     )
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -1009,6 +1399,7 @@ def build_config(args: argparse.Namespace) -> InstallerConfig:
     return InstallerConfig(
         mem0_dir=Path(args.mem0_dir).expanduser(),
         local_dir=Path(args.mem0_local_dir).expanduser().resolve(),
+        backup_dir=Path(args.backup_dir).expanduser().resolve(),
         base_url=args.base_url,
         dashboard_url=args.dashboard_url,
         user_id=user_id,
@@ -1036,6 +1427,7 @@ def build_config(args: argparse.Namespace) -> InstallerConfig:
         apply_dashboard_patch=args.apply_dashboard_patch,
         install_ollama=install_ollama,
         migrate_embedder=args.migrate_embedder,
+        upgrade_mem0=args.upgrade_mem0,
         non_interactive=non,
         dry_run=args.dry_run,
         yes=args.yes,

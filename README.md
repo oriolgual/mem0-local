@@ -32,6 +32,8 @@ mem0-local/
 ├── config.env.example
 ├── server.py
 ├── autostart.sh
+├── docs/
+│   └── upgrading-mem0.md
 ├── hooks/
 │   ├── _common.py
 │   ├── session_start.py
@@ -105,6 +107,7 @@ Useful non-interactive variants:
 ./install.py --with-claude --with-codex --with-hooks --with-autostart
 OPENAI_API_KEY=sk-... ./install.py --provider openai --non-interactive --user-id "$USER"
 ./install.py --skip-server --with-codex
+./install.py --non-interactive --user-id "$USER" --bootstrap skip --upgrade-mem0
 ```
 
 By default, the installer:
@@ -145,6 +148,17 @@ that model, pulls the new default, installs the migration helper, and prints a
 warning. Pass `--migrate-embedder` to explicitly authorize the backup, shadow
 re-embedding, verification, atomic cutover, and restart. Without that flag,
 rerunning the installer never mixes vectors from different models.
+
+The installer also does not silently update an existing upstream Mem0 checkout.
+Pass `--upgrade-mem0` to authorize a verified full-cluster backup, upstream
+fast-forward, local patch reapplication, and any required PostgreSQL major-version
+dump/restore. See [Upgrading the upstream Mem0 stack](docs/upgrading-mem0.md) for
+the safeguards, expected downtime, and rollback procedure.
+
+SQL and managed-file backups default to
+`~/.local/share/mem0-local/backups/`, deliberately outside the upstream Docker
+build context. Override that location with `--backup-dir` or
+`MEM0_LOCAL_BACKUP_DIR`.
 
 The rest of this README is the manual equivalent of the installer workflow and
 the troubleshooting reference.
@@ -192,20 +206,10 @@ You can use another LLM provider if your mem0 server configuration supports it.
 The important part is that the server has a working LLM and embedder provider
 before you bootstrap it.
 
-### Optional dashboard Dockerfile patch
-
-Some mem0 checkouts build the dashboard with Node 20 while Corepack selects a
-newer pnpm release that requires a newer Node runtime. If `make up` or
-`make bootstrap` fails while building the dashboard with a pnpm/Node version
-error, pin pnpm inside `server/dashboard/Dockerfile`:
-
-```diff
--  elif [ -f pnpm-lock.yaml ]; then corepack enable pnpm && pnpm i; \
-+  elif [ -f pnpm-lock.yaml ]; then corepack enable && corepack prepare pnpm@10.15.0 --activate && pnpm i; \
-```
-
-This is the local install patch used by the checkout this guide was tested
-against. Skip it if your upstream mem0 checkout already builds cleanly.
+Current upstream Mem0 pins its pnpm version in `server/dashboard/package.json`.
+The old local dashboard Dockerfile workaround is no longer required. The installer
+retains `--apply-dashboard-patch` only for old checkouts and skips it automatically
+when the upstream pin is present.
 
 You have two supported ways to create the first admin account and API key.
 
@@ -686,10 +690,11 @@ git pull
 ./install.py --non-interactive --user-id "$USER" --bootstrap skip
 
 cd "$HOME/code/mem0/server"
-mkdir -p backups
+BACKUP_DIR="${MEM0_LOCAL_BACKUP_DIR:-$HOME/.local/share/mem0-local/backups}"
+mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR"
 docker compose exec -T postgres pg_dump -U postgres -d postgres -t memories \
-  > "backups/memories_pre_bge_$(date +%Y%m%d%H%M%S).sql"
-chmod 600 backups/memories_pre_bge_*.sql
+  > "$BACKUP_DIR/memories_pre_bge_$(date +%Y%m%d%H%M%S).sql"
+chmod 600 "$BACKUP_DIR"/memories_pre_bge_*.sql
 
 docker compose exec -T mem0 python /app/reembed_ollama.py \
   --source-table memories \
@@ -750,9 +755,11 @@ nothing is lost — only the vectors are rebuilt.
 cd "$HOME/code/mem0/server"
 
 # 1. Back up, twice: a SQL dump on the host, and the table kept in place.
-mkdir -p backups
+BACKUP_DIR="${MEM0_LOCAL_BACKUP_DIR:-$HOME/.local/share/mem0-local/backups}"
+mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR"
 docker compose exec postgres pg_dump -U postgres -d postgres -t memories \
-  > backups/memories_pre_ollama.sql
+  > "$BACKUP_DIR/memories_pre_ollama.sql"
+chmod 600 "$BACKUP_DIR/memories_pre_ollama.sql"
 
 # 2. Stop the API, keep the old table under a new name.
 docker compose stop mem0
