@@ -6,9 +6,11 @@
 # env-driven from .env (MEM0_DEFAULT_LLM_PROVIDER / MEM0_DEFAULT_EMBEDDER_PROVIDER).
 # The mem0 command gains `pip install -q ollama` because mem0's ollama
 # integration import falls back to input(), which kills a headless server.
+# It then patches the installed adapter so search queries receive the prompt
+# expected by asymmetric embedding models while stored documents remain raw.
 services:
   mem0:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     command: >
-      sh -c "rm -rf /app/packages && pip install -q --force-reinstall --no-deps mem0ai && pip install -q ollama && alembic upgrade head && uvicorn main:app --host 0.0.0.0 --port 8000 --reload"
+      sh -c "rm -rf /app/packages && pip install -q --force-reinstall --no-deps mem0ai && pip install -q ollama && python /app/patch_mem0_ollama_embedder.py && alembic upgrade head && uvicorn main:app --host 0.0.0.0 --port 8000 --reload"

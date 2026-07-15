@@ -137,6 +137,46 @@ class InstallHelpersTest(unittest.TestCase):
         self.assertEqual(config["MEM0_API_KEY"], "m0sk_existing")
         self.assertEqual(cfg.api_key, "m0sk_existing")
 
+    def test_ollama_server_env_uses_bge_m3_embedding_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_config(root, provider="ollama", openai_api_key="")
+            cfg.server_dir.mkdir(parents=True)
+            (cfg.server_dir / ".env.example").write_text(
+                "POSTGRES_PASSWORD=change-me\nJWT_SECRET=change-me\nADMIN_API_KEY=change-me\n"
+            )
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                install.Installer(cfg).ensure_server_env()
+
+            environment = install.read_env(cfg.server_env)
+        self.assertEqual(environment["MEM0_DEFAULT_EMBEDDER_MODEL"], "bge-m3")
+        self.assertEqual(environment["MEM0_EMBEDDER_DIMS"], "1024")
+
+    def test_existing_ollama_embedder_is_preserved_until_reembedded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_config(root, provider="ollama", openai_api_key="")
+            cfg.server_dir.mkdir(parents=True)
+            (cfg.server_dir / ".env.example").write_text("")
+            cfg.server_env.write_text(
+                "POSTGRES_PASSWORD=existing\n"
+                "JWT_SECRET=existing\n"
+                "ADMIN_API_KEY=existing\n"
+                "MEM0_DEFAULT_EMBEDDER_PROVIDER=ollama\n"
+                "MEM0_DEFAULT_EMBEDDER_MODEL=mxbai-embed-large\n"
+                "MEM0_EMBEDDER_DIMS=1024\n"
+            )
+
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                install.Installer(cfg).ensure_server_env()
+
+            environment = install.read_env(cfg.server_env)
+        self.assertEqual(environment["MEM0_DEFAULT_EMBEDDER_MODEL"], "mxbai-embed-large")
+        self.assertIn("preserving existing embedder", output.getvalue())
+        self.assertIn("requires re-embedding", output.getvalue())
+
     def test_build_config_non_interactive_defaults_are_safe(self):
         with tempfile.TemporaryDirectory() as tmp:
             ns = install.parse_args(

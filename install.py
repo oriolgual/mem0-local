@@ -20,6 +20,7 @@ MEM0_REPO = "https://github.com/mem0ai/mem0.git"
 DEFAULT_BASE_URL = "http://localhost:8888"
 DEFAULT_DASHBOARD_URL = "http://localhost:3000"
 DOCKER_WAIT_SECS = 180
+DEFAULT_OLLAMA_EMBEDDER_MODEL = "bge-m3"
 CODEX_BEGIN = "# >>> mem0-local managed block >>>"
 CODEX_END = "# <<< mem0-local managed block <<<"
 CLAUDE_INSTRUCTION_BEGIN = "<!-- mem0-local managed block -->"
@@ -159,7 +160,9 @@ class Installer:
                 self.say(f"DRY RUN: would create/update {self.cfg.server_env} after cloning upstream mem0")
                 return
             raise SystemExit(f"Missing upstream env example: {example}")
-        if not self.cfg.server_env.exists():
+        server_env_existed = self.cfg.server_env.exists()
+        existing_environment = read_env(self.cfg.server_env)
+        if not server_env_existed:
             self.copy_file(example, self.cfg.server_env)
             self.chmod(self.cfg.server_env, 0o600)
 
@@ -169,13 +172,21 @@ class Installer:
             "ADMIN_API_KEY": existing_or_secret(self.cfg.server_env, "ADMIN_API_KEY"),
         }
         if self.cfg.provider == "ollama":
+            embedder_model = DEFAULT_OLLAMA_EMBEDDER_MODEL
+            existing_model = existing_environment.get("MEM0_DEFAULT_EMBEDDER_MODEL", "")
+            if server_env_existed and existing_model and existing_model != embedder_model:
+                embedder_model = existing_model
+                self.say(
+                    f"preserving existing embedder {existing_model}; changing to "
+                    f"{DEFAULT_OLLAMA_EMBEDDER_MODEL} requires re-embedding (README section 8)"
+                )
             values.update(
                 {
                     "OPENAI_API_KEY": self.cfg.openai_api_key,
                     "MEM0_DEFAULT_LLM_PROVIDER": "ollama",
                     "MEM0_DEFAULT_LLM_MODEL": "llama3.1:8b",
                     "MEM0_DEFAULT_EMBEDDER_PROVIDER": "ollama",
-                    "MEM0_DEFAULT_EMBEDDER_MODEL": "mxbai-embed-large",
+                    "MEM0_DEFAULT_EMBEDDER_MODEL": embedder_model,
                     "MEM0_EMBEDDER_DIMS": "1024",
                     "OLLAMA_BASE_URL": "http://host.docker.internal:11434",
                 }
@@ -206,10 +217,10 @@ class Installer:
             self.run_cmd(["brew", "install", "ollama"], check=False)
             self.run_cmd(["brew", "services", "start", "ollama"], check=False)
         if shutil.which("ollama"):
-            self.run_cmd(["ollama", "pull", "mxbai-embed-large"], check=False)
+            self.run_cmd(["ollama", "pull", DEFAULT_OLLAMA_EMBEDDER_MODEL], check=False)
             self.run_cmd(["ollama", "pull", "llama3.1:8b"], check=False)
         else:
-            self.say("ollama CLI not found; install Ollama and pull mxbai-embed-large and llama3.1:8b")
+            self.say("ollama CLI not found; install Ollama and pull bge-m3 and llama3.1:8b")
 
         patch_file = self.cfg.local_dir / "ollama" / "mem0-server-ollama.patch"
         if patch_file.exists() and not self.cfg.dry_run and self.cfg.mem0_dir.exists():
@@ -228,6 +239,16 @@ class Installer:
         self.copy_file(
             self.cfg.local_dir / "ollama" / "docker-compose.override.yaml",
             self.cfg.server_dir / "docker-compose.override.yaml",
+            overwrite=True,
+        )
+        self.copy_file(
+            self.cfg.local_dir / "ollama" / "patch_mem0_ollama_embedder.py",
+            self.cfg.server_dir / "patch_mem0_ollama_embedder.py",
+            overwrite=True,
+        )
+        self.copy_file(
+            self.cfg.local_dir / "ollama" / "reembed_ollama.py",
+            self.cfg.server_dir / "reembed_ollama.py",
             overwrite=True,
         )
 
