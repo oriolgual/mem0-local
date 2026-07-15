@@ -38,8 +38,10 @@ mem0-local/
 │   ├── user_prompt.py
 │   └── pre_compact.py
 └── ollama/
+    ├── benchmark_embeddings.py
     ├── mem0-server-ollama.patch
     ├── docker-compose.override.yaml
+    ├── patch_mem0_ollama_embedder.py
     └── reembed_ollama.py
 ```
 
@@ -137,9 +139,12 @@ Use `--bootstrap browser` if you prefer the dashboard setup wizard. In that
 mode, the installer prompts for the dashboard's `m0sk_...` API key and writes it
 into `config.env` before configuring MCP.
 
-The installer does not automate the Ollama re-embedding migration from section
-8. That migration changes database tables and should stay an explicit manual
-maintenance task.
+The installer does not replace an existing embedding model during a normal
+rerun. When it finds an existing Ollama model in `server/.env`, it preserves
+that model, pulls the new default, installs the migration helper, and prints a
+warning. Pass `--migrate-embedder` to explicitly authorize the backup, shadow
+re-embedding, verification, atomic cutover, and restart. Without that flag,
+rerunning the installer never mixes vectors from different models.
 
 The rest of this README is the manual equivalent of the installer workflow and
 the troubleshooting reference.
@@ -544,7 +549,7 @@ By default the mem0 server calls OpenAI for two jobs: an LLM that extracts
 facts on every `add_memory`, and an embedder that vectorizes text on every
 add and search. Both can run locally through [Ollama](https://ollama.com),
 removing the cloud dependency and per-call cost. The `ollama/` directory in
-this repo holds the three artifacts the setup needs.
+this repo holds the runtime patch, migration helper, and benchmark tooling.
 
 ### Where to run Ollama: host, not container
 
@@ -557,8 +562,8 @@ crawl at a few tokens per second. On the host, Ollama uses Metal and an
 ```bash
 brew install ollama
 brew services start ollama   # launchd service, survives reboots
-ollama pull mxbai-embed-large   # embedder, 1024 dims, ~670MB
-ollama pull llama3.1:8b         # extraction LLM, ~4.9GB
+ollama pull bge-m3        # embedder, 1024 dims, ~1.2GB
+ollama pull llama3.1:8b  # extraction LLM, ~4.9GB
 ```
 
 Model guidance: pick a non-thinking instruct model for the LLM. mem0's
@@ -566,6 +571,40 @@ Ollama driver cannot disable thinking modes, so a model like `qwen3:8b`
 burns hundreds of hidden reasoning tokens (roughly 10 extra seconds) per
 extraction call before emitting its JSON. `llama3.1:8b` has no thinking
 mode and matches mem0's own defaults.
+
+### Benchmark embedding models on your memories
+
+`ollama/benchmark_embeddings.py` compares `mxbai-embed-large`, Qwen3
+Embedding 0.6B, and BGE-M3 against the text already stored in `memories`. It
+generates indirect English, Spanish, and Catalan queries, evaluates retrieval
+inside each memory's exact user/agent/run scope, treats duplicate rows as
+equivalent results, and rejects queries that copy four-word spans from their
+target. Query generation checkpoints after every batch so an interrupted run
+can resume.
+
+The generated query file is derived from private memories. Keep it under
+`.context`, `/tmp`, or another gitignored location.
+
+```bash
+ollama pull mxbai-embed-large
+ollama pull qwen3-embedding:0.6b
+ollama pull bge-m3
+
+cd "$HOME/code/mem0/server"
+docker compose cp "$MEM0_LOCAL_DIR/ollama/benchmark_embeddings.py" mem0:/tmp/
+docker compose exec -T mem0 python /tmp/benchmark_embeddings.py \
+  --target-count 240 \
+  --write-queries /tmp/embedding_queries.json \
+  --output /tmp/embedding_results.json
+```
+
+On the 15 July 2026 local corpus (1,133 rows, 734 distinct scoped memories,
+240 leakage-checked queries), BGE-M3 was the clear upgrade over the previous
+`mxbai-embed-large` default: recall@5 rose from 72.1% to 78.8%, recall@10
+from 79.6% to 85.8%, and MRR from 0.559 to 0.622. The paired 95% confidence
+interval for the recall@5 improvement was +2.1 to +11.3 percentage points.
+Qwen3 Embedding 0.6B with a query instruction placed second at 75.8%
+recall@5. BGE-M3 is therefore the default for fresh local installs.
 
 ### Patch the mem0 server
 
@@ -578,19 +617,26 @@ cd "$HOME/code/mem0"
 git apply "$MEM0_LOCAL_DIR/ollama/mem0-server-ollama.patch"
 ```
 
-Copy the compose override next to the server compose file:
+Copy the compose override and startup patch next to the server compose file:
 
 ```bash
 cp "$MEM0_LOCAL_DIR/ollama/docker-compose.override.yaml" "$HOME/code/mem0/server/"
+cp "$MEM0_LOCAL_DIR/ollama/patch_mem0_ollama_embedder.py" "$HOME/code/mem0/server/"
+cp "$MEM0_LOCAL_DIR/ollama/reembed_ollama.py" "$HOME/code/mem0/server/"
 ```
 
-The override does two things: maps `host.docker.internal` to the host so
-the container can reach host Ollama, and adds `pip install -q ollama` to
-the container start command (mem0's Ollama integration falls back to an
-interactive `input()` prompt when the package is missing, which kills a
-headless server). `docker compose` auto-loads the override when you run it
-from the server directory without `-f`; if you script compose with an
-explicit `-f`, pass both files (this repo's `autostart.sh` does).
+The override maps `host.docker.internal` to the host, installs the Ollama
+client, and applies the action-aware embedder patch at startup. The patch is
+needed because upstream mem0 currently accepts a search/add action but sends
+both to Ollama unchanged. Models that require asymmetric prompts can now use a
+search-only prefix while stored documents remain raw. Defaults are included
+for `mxbai-embed-large`, Qwen3 Embedding, and Nomic; the environment variables
+`MEM0_EMBEDDER_SEARCH_PREFIX` and `MEM0_EMBEDDER_DOCUMENT_PREFIX` override them
+(an explicitly empty value disables a default).
+
+`docker compose` auto-loads the override when you run it from the server
+directory without `-f`; if you script compose with an explicit `-f`, pass both
+files (this repo's `autostart.sh` does).
 
 Then set the providers in `server/.env`:
 
@@ -598,7 +644,7 @@ Then set the providers in `server/.env`:
 MEM0_DEFAULT_LLM_PROVIDER=ollama
 MEM0_DEFAULT_LLM_MODEL=llama3.1:8b
 MEM0_DEFAULT_EMBEDDER_PROVIDER=ollama
-MEM0_DEFAULT_EMBEDDER_MODEL=mxbai-embed-large
+MEM0_DEFAULT_EMBEDDER_MODEL=bge-m3
 MEM0_EMBEDDER_DIMS=1024
 OLLAMA_BASE_URL=http://host.docker.internal:11434
 ```
@@ -606,12 +652,97 @@ OLLAMA_BASE_URL=http://host.docker.internal:11434
 On a fresh install, that is everything: continue with the bootstrap from
 section 1 and the stack is fully local from the first memory.
 
-### Migrating an existing store: re-embedding
+### Upgrading an existing mxbai install to BGE-M3
+
+Rerunning `install.py` is safe: without an explicit migration flag, it keeps
+`MEM0_DEFAULT_EMBEDDER_MODEL=mxbai-embed-large` until the stored vectors have
+been rebuilt. To have the installer perform the complete rollback-safe
+migration, run:
+
+```bash
+cd "$MEM0_LOCAL_DIR"
+git pull
+./install.py --non-interactive --user-id "$USER" --bootstrap skip \
+  --migrate-embedder
+```
+
+The forced path creates a mode-`0600` SQL backup, synchronizes a BGE shadow
+table, stops writes, verifies exact ID and payload parity, atomically swaps the
+tables, retains the old collection under a dated rollback name, updates
+`server/.env`, and restarts `mem0`. It aborts without switching models if the
+shadow copy cannot be verified.
+
+To perform the same process manually, use the steps below. A normal installer
+rerun still pulls BGE-M3 and copies the benchmark, startup patch, and migration
+helper into the server.
+
+First update this repository and rerun the installer normally. Confirm its
+`preserving existing embedder` message, then build the BGE collection in a
+shadow table while the old API remains available:
+
+```bash
+cd "$MEM0_LOCAL_DIR"
+git pull
+./install.py --non-interactive --user-id "$USER" --bootstrap skip
+
+cd "$HOME/code/mem0/server"
+mkdir -p backups
+docker compose exec -T postgres pg_dump -U postgres -d postgres -t memories \
+  > "backups/memories_pre_bge_$(date +%Y%m%d%H%M%S).sql"
+chmod 600 backups/memories_pre_bge_*.sql
+
+docker compose exec -T mem0 python /app/reembed_ollama.py \
+  --source-table memories \
+  --target-table memories_bge_m3_1024 \
+  --model bge-m3 \
+  --dimensions 1024 \
+  --delete-missing
+```
+
+Stop the API and verify that the shadow table has every ID and payload. If the
+last value below is not zero, restart the old API, rerun the resumable command
+above, and repeat this check before continuing.
+
+```bash
+docker compose stop mem0
+docker compose exec -T postgres psql -U postgres -d postgres -c \
+  "SELECT (SELECT count(*) FROM memories) AS old_rows,
+          (SELECT count(*) FROM memories_bge_m3_1024) AS new_rows,
+          (SELECT count(*) FROM (
+             SELECT id, payload FROM memories
+             EXCEPT
+             SELECT id, payload FROM memories_bge_m3_1024
+           ) missing) AS missing_or_changed;"
+```
+
+Set `MEM0_DEFAULT_EMBEDDER_MODEL=bge-m3` in `server/.env`, then atomically swap
+the tables and restart. The old vectors remain under a dated table name for
+rollback.
+
+```bash
+stamp=$(date +%Y%m%d)
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d postgres -c \
+  "BEGIN;
+   ALTER TABLE memories RENAME TO memories_mxbai_1024_${stamp};
+   ALTER TABLE memories_bge_m3_1024 RENAME TO memories;
+   COMMIT;"
+docker compose up -d mem0
+
+curl -fsS http://localhost:8888/auth/setup-status
+```
+
+Rollback is the reverse: stop `mem0`, rename the active `memories` table out
+of the way, rename the retained mxbai table back to `memories`, restore
+`MEM0_DEFAULT_EMBEDDER_MODEL=mxbai-embed-large`, and restart. Set
+`MEM0_EMBEDDER_SEARCH_PREFIX=` as an empty value if exact pre-upgrade mxbai
+query behavior is required.
+
+### Migrating an OpenAI store to Ollama
 
 Swapping the LLM is free — it only touches the write path. Swapping the
 embedder is not: vectors from different models are incompatible, and the
 pgvector column is fixed-width (OpenAI's `text-embedding-3-small` is 1536
-dims, `mxbai-embed-large` is 1024). Existing memories must be re-embedded
+dims, BGE-M3 is 1024). Existing memories must be re-embedded
 from their stored text. The raw text survives in the `payload` column, so
 nothing is lost — only the vectors are rebuilt.
 
@@ -632,20 +763,19 @@ docker compose exec postgres psql -U postgres -d postgres \
 #    dimension on first use; trigger it with any search.
 docker compose up -d mem0
 
-# 4. Re-embed every old row into the new table (idempotent, preserves ids,
-#    payloads, and timestamps).
-cp "$MEM0_LOCAL_DIR/ollama/reembed_ollama.py" .
-docker compose exec mem0 python /app/reembed_ollama.py
-
-# 5. Recreate the vector index for search speed.
-docker compose exec postgres psql -U postgres -d postgres -c \
-  "CREATE INDEX IF NOT EXISTS memories_1024_hnsw_idx ON memories USING hnsw (vector vector_cosine_ops);"
+# 4. Re-embed every old row into the new table. The command is resumable,
+#    preserves ids/payloads/timestamps, and creates the HNSW index at the end.
+docker compose exec mem0 python /app/reembed_ollama.py \
+  --source-table memories_openai_1536 \
+  --target-table memories \
+  --model bge-m3 \
+  --dimensions 1024
 ```
 
-The script targets the table name and models used above; edit its
-constants if yours differ. Verify with a search through the MCP shim or
-the dashboard, then drop `memories_openai_1536` whenever you stop wanting
-the rollback path.
+The script refuses to modify the source table and verifies the target vector
+width before inserting anything. Verify with a search through the MCP shim or
+the dashboard, then drop `memories_openai_1536` whenever you stop wanting the
+rollback path.
 
 ### Reverting
 
