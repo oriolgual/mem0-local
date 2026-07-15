@@ -35,6 +35,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--ollama-url", default=os.environ.get("OLLAMA_BASE_URL", "http://host.docker.internal:11434"))
     parser.add_argument("--skip-index", action="store_true")
+    parser.add_argument("--delete-missing", action="store_true")
     return parser.parse_args()
 
 
@@ -78,11 +79,28 @@ def pending_rows(connection: psycopg.Connection, source: str, target: str) -> li
             sql.SQL(
                 "SELECT source.id, source.payload FROM {} source "
                 "WHERE coalesce(source.payload->>'data', '') <> '' "
-                "AND NOT EXISTS (SELECT 1 FROM {} target WHERE target.id = source.id) "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM {} target "
+                "  WHERE target.id = source.id AND target.payload = source.payload"
+                ") "
                 "ORDER BY source.id"
             ).format(sql.Identifier(source), sql.Identifier(target))
         )
         return cursor.fetchall()
+
+
+def delete_missing_rows(connection: psycopg.Connection, source: str, target: str) -> int:
+    with connection.cursor() as cursor:
+        cursor.execute(
+            sql.SQL(
+                "DELETE FROM {} target WHERE NOT EXISTS ("
+                "SELECT 1 FROM {} source WHERE source.id = target.id"
+                ")"
+            ).format(sql.Identifier(target), sql.Identifier(source))
+        )
+        deleted = cursor.rowcount
+    connection.commit()
+    return deleted
 
 
 def embed_batch(client: Client, model: str, texts: list[str], dimensions: int) -> list[list[float]]:
@@ -117,6 +135,9 @@ def main() -> int:
     connection = connect()
     client = Client(host=args.ollama_url)
     ensure_target(connection, args.target_table, args.dimensions)
+    if args.delete_missing:
+        deleted = delete_missing_rows(connection, args.source_table, args.target_table)
+        print(f"deleted stale target rows: {deleted}", flush=True)
     rows = pending_rows(connection, args.source_table, args.target_table)
     print(f"rows pending: {len(rows)}", flush=True)
 
@@ -134,9 +155,10 @@ def main() -> int:
         ]
         with connection.cursor() as cursor:
             cursor.executemany(
-                sql.SQL("INSERT INTO {} (id, vector, payload) VALUES (%s, %s, %s) ON CONFLICT (id) DO NOTHING").format(
-                    sql.Identifier(args.target_table)
-                ),
+                sql.SQL(
+                    "INSERT INTO {} (id, vector, payload) VALUES (%s, %s, %s) "
+                    "ON CONFLICT (id) DO UPDATE SET vector = EXCLUDED.vector, payload = EXCLUDED.payload"
+                ).format(sql.Identifier(args.target_table)),
                 values,
             )
         connection.commit()

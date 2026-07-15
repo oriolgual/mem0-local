@@ -21,6 +21,8 @@ DEFAULT_BASE_URL = "http://localhost:8888"
 DEFAULT_DASHBOARD_URL = "http://localhost:3000"
 DOCKER_WAIT_SECS = 180
 DEFAULT_OLLAMA_EMBEDDER_MODEL = "bge-m3"
+DEFAULT_OLLAMA_EMBEDDER_DIMS = 1024
+DEFAULT_OLLAMA_SHADOW_TABLE = "memories_bge_m3_1024"
 CODEX_BEGIN = "# >>> mem0-local managed block >>>"
 CODEX_END = "# <<< mem0-local managed block <<<"
 CLAUDE_INSTRUCTION_BEGIN = "<!-- mem0-local managed block -->"
@@ -53,6 +55,7 @@ class InstallerConfig:
     edit_dotfiles: bool
     apply_dashboard_patch: bool
     install_ollama: bool
+    migrate_embedder: bool
     non_interactive: bool
     dry_run: bool
     yes: bool
@@ -95,6 +98,8 @@ class Installer:
             self.ensure_shim()
         if not self.cfg.skip_server and not self.cfg.skip_docker:
             self.start_stack()
+            if self.cfg.migrate_embedder:
+                self.migrate_embedder()
             self.bootstrap_admin()
         self.write_local_config()
         if self.cfg.with_claude:
@@ -110,6 +115,10 @@ class Installer:
         self.print_finish()
 
     def check_prerequisites(self) -> None:
+        if self.cfg.migrate_embedder and (
+            self.cfg.provider != "ollama" or self.cfg.skip_server or self.cfg.skip_docker
+        ):
+            raise SystemExit("--migrate-embedder requires the Ollama provider and a managed Docker server")
         if not self.cfg.skip_server:
             self.require_command("git")
             if not self.cfg.skip_docker:
@@ -270,6 +279,175 @@ class Installer:
     def start_stack(self) -> None:
         self.ensure_container_runtime()
         self.run_cmd(["make", "up"], cwd=self.cfg.server_dir)
+
+    def compose(self, *args: str, capture: bool = False, check: bool = True) -> str:
+        return self.run_cmd(
+            ["docker", "compose", *args],
+            cwd=self.cfg.server_dir,
+            capture=capture,
+            check=check,
+        )
+
+    def postgres_query(self, statement: str) -> str:
+        return self.compose(
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "-At",
+            "-c",
+            statement,
+            capture=True,
+        ).strip()
+
+    def dump_memories(self) -> Path:
+        timestamp = time.strftime("%Y%m%d%H%M%S")
+        backup = self.cfg.server_dir / "backups" / f"memories_pre_bge_{timestamp}.sql"
+        command = [
+            "docker",
+            "compose",
+            "exec",
+            "-T",
+            "postgres",
+            "pg_dump",
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "-t",
+            "memories",
+        ]
+        display = " ".join(shell_quote(part) for part in command)
+        self.say(("DRY RUN: " if self.cfg.dry_run else "") + f"{display} > {backup}")
+        if self.cfg.dry_run:
+            return backup
+
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        with backup.open("w") as output:
+            result = subprocess.run(
+                command,
+                cwd=str(self.cfg.server_dir),
+                stdout=output,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+        if result.returncode != 0:
+            backup.unlink(missing_ok=True)
+            raise SystemExit(f"Memory backup failed ({result.returncode}): {result.stderr}")
+        backup.chmod(0o600)
+        return backup
+
+    def migrate_embedder(self) -> None:
+        environment = read_env(self.cfg.server_env)
+        current_model = environment.get("MEM0_DEFAULT_EMBEDDER_MODEL", "")
+        current_provider = environment.get("MEM0_DEFAULT_EMBEDDER_PROVIDER", "")
+        if current_model == DEFAULT_OLLAMA_EMBEDDER_MODEL:
+            self.say(f"embedder already uses {DEFAULT_OLLAMA_EMBEDDER_MODEL}; migration not needed")
+            return
+        if not current_model:
+            raise SystemExit("Cannot migrate embedder because MEM0_DEFAULT_EMBEDDER_MODEL is not set")
+        if current_provider not in {"", "ollama"}:
+            raise SystemExit("--migrate-embedder currently supports existing Ollama collections only")
+
+        model_slug = re.sub(r"[^a-z0-9]+", "_", current_model.lower()).strip("_")[:24]
+        rollback_table = f"memories_{model_slug}_rollback_{time.strftime('%Y%m%d%H%M%S')}"
+        shadow_table = DEFAULT_OLLAMA_SHADOW_TABLE
+        self.say(
+            f"migrating embedder {current_model} -> {DEFAULT_OLLAMA_EMBEDDER_MODEL} "
+            f"through shadow table {shadow_table}"
+        )
+        backup = self.dump_memories()
+
+        reembed_command = (
+            "exec",
+            "-T",
+            "mem0",
+            "python",
+            "/app/reembed_ollama.py",
+            "--source-table",
+            "memories",
+            "--target-table",
+            shadow_table,
+            "--model",
+            DEFAULT_OLLAMA_EMBEDDER_MODEL,
+            "--dimensions",
+            str(DEFAULT_OLLAMA_EMBEDDER_DIMS),
+            "--delete-missing",
+        )
+
+        if self.cfg.dry_run:
+            self.compose(*reembed_command)
+            self.compose("stop", "mem0")
+            self.say("DRY RUN: would verify exact ID and payload parity between live and shadow tables")
+        else:
+            exists = self.postgres_query("SELECT to_regclass('public.memories') IS NOT NULL;")
+            if exists != "t":
+                raise SystemExit("Cannot migrate embedder because the memories table does not exist")
+
+            verified = False
+            for attempt in range(3):
+                self.compose(*reembed_command)
+                self.compose("stop", "mem0")
+                state = self.postgres_query(
+                    f"""
+                    SELECT
+                      (SELECT count(*) FROM memories),
+                      (SELECT count(*) FROM {shadow_table}),
+                      (SELECT count(*) FROM (
+                        (SELECT id, payload FROM memories EXCEPT SELECT id, payload FROM {shadow_table})
+                        UNION ALL
+                        (SELECT id, payload FROM {shadow_table} EXCEPT SELECT id, payload FROM memories)
+                      ) differences);
+                    """
+                )
+                try:
+                    source_rows, shadow_rows, differences = (int(value) for value in state.split("|"))
+                except (TypeError, ValueError) as error:
+                    self.compose("up", "-d", "mem0", check=False)
+                    raise SystemExit(f"Could not verify shadow collection: {state!r}") from error
+                if source_rows == shadow_rows and differences == 0:
+                    verified = True
+                    break
+                self.say(
+                    f"shadow changed during migration (source={source_rows}, shadow={shadow_rows}, "
+                    f"differences={differences}); retrying"
+                )
+                self.compose("up", "-d", "mem0")
+            if not verified:
+                self.compose("up", "-d", "mem0", check=False)
+                raise SystemExit("Could not obtain an exact shadow copy after three attempts; old embedder remains active")
+
+        self.upsert_env(
+            self.cfg.server_env,
+            {
+                "MEM0_DEFAULT_EMBEDDER_PROVIDER": "ollama",
+                "MEM0_DEFAULT_EMBEDDER_MODEL": DEFAULT_OLLAMA_EMBEDDER_MODEL,
+                "MEM0_EMBEDDER_DIMS": str(DEFAULT_OLLAMA_EMBEDDER_DIMS),
+            },
+        )
+        swap = (
+            "BEGIN; "
+            "LOCK TABLE memories IN ACCESS EXCLUSIVE MODE; "
+            f"ALTER TABLE memories RENAME TO {rollback_table}; "
+            f"ALTER TABLE {shadow_table} RENAME TO memories; "
+            "COMMIT;"
+        )
+        try:
+            self.postgres_query(swap)
+        except SystemExit:
+            self.upsert_env(self.cfg.server_env, {"MEM0_DEFAULT_EMBEDDER_MODEL": current_model})
+            self.compose("up", "-d", "mem0", check=False)
+            raise
+        self.compose("up", "-d", "mem0")
+        self.say(f"embedding migration complete; rollback table: {rollback_table}")
+        self.say(f"memory backup: {backup}")
 
     def ensure_container_runtime(self) -> None:
         if self.docker_info_ok():
@@ -784,6 +962,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--no-edit-dotfiles", action="store_true")
     parser.add_argument("--apply-dashboard-patch", action="store_true")
     parser.add_argument("--install-ollama", action="store_true")
+    parser.add_argument(
+        "--migrate-embedder",
+        action="store_true",
+        help="Back up and migrate an existing Ollama memory collection to BGE-M3",
+    )
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("-y", "--yes", action="store_true")
@@ -852,6 +1035,7 @@ def build_config(args: argparse.Namespace) -> InstallerConfig:
         edit_dotfiles=edit_dotfiles,
         apply_dashboard_patch=args.apply_dashboard_patch,
         install_ollama=install_ollama,
+        migrate_embedder=args.migrate_embedder,
         non_interactive=non,
         dry_run=args.dry_run,
         yes=args.yes,

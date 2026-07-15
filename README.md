@@ -139,11 +139,12 @@ Use `--bootstrap browser` if you prefer the dashboard setup wizard. In that
 mode, the installer prompts for the dashboard's `m0sk_...` API key and writes it
 into `config.env` before configuring MCP.
 
-The installer does not automatically replace an existing embedding model.
-When it finds an existing Ollama model in `server/.env`, it preserves that
-model, pulls the new default, installs the migration helper, and prints a
-warning. Follow the explicit, rollback-safe upgrade procedure in section 8;
-rerunning the installer alone never mixes vectors from different models.
+The installer does not replace an existing embedding model during a normal
+rerun. When it finds an existing Ollama model in `server/.env`, it preserves
+that model, pulls the new default, installs the migration helper, and prints a
+warning. Pass `--migrate-embedder` to explicitly authorize the backup, shadow
+re-embedding, verification, atomic cutover, and restart. Without that flag,
+rerunning the installer never mixes vectors from different models.
 
 The rest of this README is the manual equivalent of the installer workflow and
 the troubleshooting reference.
@@ -653,10 +654,27 @@ section 1 and the stack is fully local from the first memory.
 
 ### Upgrading an existing mxbai install to BGE-M3
 
-Rerunning `install.py` is safe, but deliberately does **not** perform the
-database migration. It keeps `MEM0_DEFAULT_EMBEDDER_MODEL=mxbai-embed-large`
-until the stored vectors have been rebuilt. The installer does pull BGE-M3 and
-copy the benchmark, startup patch, and migration helper into the server.
+Rerunning `install.py` is safe: without an explicit migration flag, it keeps
+`MEM0_DEFAULT_EMBEDDER_MODEL=mxbai-embed-large` until the stored vectors have
+been rebuilt. To have the installer perform the complete rollback-safe
+migration, run:
+
+```bash
+cd "$MEM0_LOCAL_DIR"
+git pull
+./install.py --non-interactive --user-id "$USER" --bootstrap skip \
+  --migrate-embedder
+```
+
+The forced path creates a mode-`0600` SQL backup, synchronizes a BGE shadow
+table, stops writes, verifies exact ID and payload parity, atomically swaps the
+tables, retains the old collection under a dated rollback name, updates
+`server/.env`, and restarts `mem0`. It aborts without switching models if the
+shadow copy cannot be verified.
+
+To perform the same process manually, use the steps below. A normal installer
+rerun still pulls BGE-M3 and copies the benchmark, startup patch, and migration
+helper into the server.
 
 First update this repository and rerun the installer normally. Confirm its
 `preserving existing embedder` message, then build the BGE collection in a
@@ -677,7 +695,8 @@ docker compose exec -T mem0 python /app/reembed_ollama.py \
   --source-table memories \
   --target-table memories_bge_m3_1024 \
   --model bge-m3 \
-  --dimensions 1024
+  --dimensions 1024 \
+  --delete-missing
 ```
 
 Stop the API and verify that the shadow table has every ID and payload. If the
